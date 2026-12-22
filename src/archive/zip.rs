@@ -24,7 +24,7 @@ fn try_extract_fb2_from_zip<R: Read + Seek>(
         if !f.is_file() {
             return None;
         }
-        if !f.name().to_ascii_lowercase().ends_with(".fb2") {
+        if !f.name().ok()?.to_ascii_lowercase().ends_with(".fb2") {
             return None;
         }
         if f.size() > limits::MAX_ENTRY_SIZE {
@@ -92,11 +92,12 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
     let candidates: Vec<(usize, String)> = (0..archive.len())
         .filter_map(|i| {
             let f = archive.by_index(i).ok()?;
+            let name = f.name().ok()?;
             if f.is_file()
-                && settings.accepts_image_ext(f.name())
+                && settings.accepts_image_ext(&name)
                 && f.size() <= limits::MAX_ENTRY_SIZE
             {
-                Some((i, f.name().to_string()))
+                Some((i, name.into_owned()))
             } else {
                 None
             }

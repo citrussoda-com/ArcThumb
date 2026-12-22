@@ -53,7 +53,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ]}
 winreg = "0.56"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # 7z reader. `sevenz-rust2` is the maintained fork of the original
 # `sevenz-rust` (whose repo is gone and whose last release was
 # 2024-07). The DLL only decodes, so the default features are off:
@@ -87,7 +87,7 @@ image = { version = "0.25", default-features = false, features = [
 # compiled. Only used for large-JPEG sources; other formats skip
 # this decoder entirely.
 jpeg-decoder = "0.3"
-jxl-image-rs-integration = { version = "0.7", optional = true, default-features = false, features = [
+jxl-image-rs-integration = { version = "0.8", optional = true, default-features = false, features = [
     "sse42",
     "avx",
 ] }
@@ -161,7 +161,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]}
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Used by archive::tests to compute the file/header CRCs needed to
 # hand-craft a minimal RAR4 fixture in-memory (RAR is a proprietary
