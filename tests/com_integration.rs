@@ -29,9 +29,12 @@ use std::ffi::{OsString, c_void};
 use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
-use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP, HGDIOBJ};
+use windows::Win32::Foundation::{COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
+use windows::Win32::Graphics::Gdi::{
+    BITMAP, CLR_INVALID, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IClassFactory, IStream,
 };
@@ -42,7 +45,8 @@ use windows::Win32::UI::Shell::{
     IPreviewHandler, IThumbnailProvider, SHCreateMemStream, WTS_ALPHATYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, IsWindow, WINDOW_EX_STYLE, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE,
+    PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, w};
 
@@ -128,6 +132,9 @@ fn to_wide(path: &std::path::Path) -> Vec<u16> {
         .chain(std::iter::once(0))
         .collect()
 }
+
+/// The colour of every pixel of [`make_tiny_png`], as GDI reports it.
+const PNG_COLOR: COLORREF = COLORREF(0x0000_00FF); // 0x00BBGGRR: red
 
 /// Build a tiny in-memory PNG so we have realistic image bytes for
 /// the archive entry. Using the `image` crate keeps the fixture
@@ -412,6 +419,16 @@ fn create_hidden_parent() -> HWND {
     hwnd
 }
 
+/// Dispatch everything waiting in this thread's message queue.
+fn pump_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 #[test]
 fn preview_class_factory_creates_handler() {
     let _com = ComApartment::enter();
@@ -465,6 +482,25 @@ fn preview_handler_end_to_end() {
     assert!(!child.is_invalid(), "child HWND is invalid");
     let alive = unsafe { IsWindow(Some(child)) };
     assert!(alive.as_bool(), "child window not alive after DoPreview");
+
+    // The image has to reach the screen by itself: DoPreview schedules
+    // the final bitmap on a timer, and nothing else invalidates the
+    // window here.
+    unsafe {
+        let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut centre = COLORREF(CLR_INVALID);
+    while centre != PNG_COLOR && Instant::now() < deadline {
+        pump_messages();
+        std::thread::sleep(Duration::from_millis(10));
+        unsafe {
+            let dc = GetDC(Some(child));
+            centre = GetPixel(dc, 200, 200);
+            ReleaseDC(Some(child), dc);
+        }
+    }
+    assert_eq!(centre, PNG_COLOR, "cover never appeared in the preview");
 
     // Unload should tear it down.
     unsafe { preview.Unload().expect("Unload failed") };
