@@ -381,6 +381,55 @@ fn preview_pane_shows_cover() {
             break rgb;
         }
     };
+    // TEMPORARY diagnostics.
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{
+            GetUpdateRect, InvalidateRect, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClientRect, GetParent, GetWindowRect, IsWindowVisible, SW_SHOWNA, ShowWindow,
+        };
+        let dump = |when: &str| {
+            let (mut wr, mut cr, mut ur) = (RECT::default(), RECT::default(), RECT::default());
+            let _ = GetWindowRect(child, &mut wr);
+            let _ = GetClientRect(child, &mut cr);
+            let pending = GetUpdateRect(child, Some(&mut ur), false).as_bool();
+            let screen = GetDC(None);
+            let on_screen = GetPixel(screen, 200, 200).0;
+            ReleaseDC(None, screen);
+            eprintln!(
+                "{when}: child px={:?} parent px={:?} screen px={on_screen:06x} win={wr:?} client={cr:?} pending={pending} {ur:?} visible={} parent_visible={} parent_ok={}",
+                pixel_at(child, 200, 200),
+                pixel_at(parent, 200, 200),
+                IsWindowVisible(child).as_bool(),
+                IsWindowVisible(parent).as_bool(),
+                GetParent(child).ok() == Some(parent),
+            );
+        };
+        dump("after wait");
+        let _ = RedrawWindow(Some(child), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        pump_messages(Duration::from_millis(500));
+        dump("after redraw 1");
+        let _ = InvalidateRect(Some(child), None, true);
+        pump_messages(Duration::from_millis(500));
+        dump("after redraw 2");
+        let _ = ShowWindow(child, SW_SHOWNA);
+        pump_messages(Duration::from_millis(500));
+        dump("after show");
+        preview
+            .SetRect(&RECT {
+                left: 0,
+                top: 0,
+                right: 300,
+                bottom: 300,
+            })
+            .expect("SetRect");
+        pump_messages(Duration::from_millis(1000));
+        dump("after SetRect");
+        preview.SetRect(&rect).expect("SetRect");
+        pump_messages(Duration::from_millis(1000));
+        dump("after SetRect 2");
+    }
     assert!(is_cover(rgb), "centre pixel of the preview is {rgb:?}");
 
     unsafe { preview.Unload().expect("Unload") };
