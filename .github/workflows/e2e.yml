@@ -38,10 +38,12 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # Never saved here: only develop writes caches (see ci.yml).
+      # `shared-key` makes this read the cache of ci.yml's `test` job,
+      # which develop writes. Nothing is saved from here.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: test
           save-if: false
 
       - name: Build
