@@ -1,11 +1,24 @@
 //! ZIP backend — handles plain ZIPs, CBZ, EPUB, and FB2-inside-ZIP.
 
 use std::error::Error;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::ContentKind;
 use crate::settings::Settings;
 use crate::{ebook, limits};
+
+/// Decoded name of the entry at `index`, without touching the stream.
+fn entry_name<R: Read + Seek>(archive: &zip::ZipArchive<R>, index: usize) -> Option<String> {
+    Some(archive.name_for_index(index)?.ok()?.into_owned())
+}
+
+/// Can the entry at `index` be extracted, and is it a file within the
+/// per-entry size cap? Reads the entry's local header.
+fn is_usable_entry<R: Read + Seek>(archive: &mut zip::ZipArchive<R>, index: usize) -> bool {
+    archive
+        .by_index(index)
+        .is_ok_and(|f| f.is_file() && f.size() <= limits::MAX_ENTRY_SIZE)
+}
 
 /// Look for an `.fb2` entry inside an already-opened ZIP archive
 /// (the `.fb2.zip` distribution convention). Returns `None` if no
@@ -19,18 +32,9 @@ fn try_extract_fb2_from_zip<R: Read + Seek>(
     // names from Windows tools) is exposed by `name()` as a CP437
     // transcription, but `by_name` keys on the raw bytes, so a name
     // round-trip would miss it. See issue #44.
-    let fb2_index: usize = (0..archive.len()).find_map(|i| {
-        let f = archive.by_index(i).ok()?;
-        if !f.is_file() {
-            return None;
-        }
-        if !f.name().ok()?.to_ascii_lowercase().ends_with(".fb2") {
-            return None;
-        }
-        if f.size() > limits::MAX_ENTRY_SIZE {
-            return None;
-        }
-        Some(i)
+    let fb2_index: usize = (0..archive.len()).find(|&i| {
+        entry_name(archive, i).is_some_and(|name| name.to_ascii_lowercase().ends_with(".fb2"))
+            && is_usable_entry(archive, i)
     })?;
 
     // Second pass: extract that entry's bytes and pass to the FB2
@@ -46,7 +50,9 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
     settings: &Settings,
 ) -> Result<(String, Vec<u8>, ContentKind), Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
-    let mut archive = zip::ZipArchive::new(reader)?;
+    // Buffered because parsing the central directory takes a couple of
+    // tiny reads per entry, and each one is a COM call on the stream.
+    let mut archive = zip::ZipArchive::new(BufReader::new(reader))?;
 
     // Entry-count guard. `ZipArchive::new` has already populated its
     // internal list from the central directory, so a hostile archive
@@ -80,32 +86,27 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
         return Ok((name, bytes, ContentKind::Fb2));
     }
 
-    // Collect image candidates that also fit under the per-entry size
-    // cap. Oversized entries are skipped, not an error — maybe a
-    // smaller sibling is usable. Each candidate carries its entry index
-    // so the chosen image is read back by index, never by name: when an
-    // entry name isn't valid UTF-8 and the EFS flag is clear (legacy
-    // codepage names written by some Windows ZIP tools), `name()`
-    // returns a CP437 transcription whose bytes no longer match the raw
-    // central-directory key that `by_name` looks up, so a name round-trip
-    // would silently miss the entry. See issue #44.
+    // Collect the image candidates by name alone: the names are already
+    // in memory, while looking at an entry costs a seek and a read for
+    // its local header. Each candidate carries its entry index so the
+    // chosen image is read back by index, never by name: when an entry
+    // name isn't valid UTF-8 and the EFS flag is clear (legacy codepage
+    // names written by some Windows ZIP tools), the decoded name is a
+    // CP437 transcription whose bytes no longer match the raw
+    // central-directory key that `by_name` looks up, so a name
+    // round-trip would silently miss the entry. See issue #44.
     let candidates: Vec<(usize, String)> = (0..archive.len())
-        .filter_map(|i| {
-            let f = archive.by_index(i).ok()?;
-            let name = f.name().ok()?;
-            if f.is_file()
-                && settings.accepts_image_ext(&name)
-                && f.size() <= limits::MAX_ENTRY_SIZE
-            {
-                Some((i, name.into_owned()))
-            } else {
-                None
-            }
-        })
+        .filter_map(|i| Some((i, entry_name(&archive, i)?)))
+        .filter(|(_, name)| settings.accepts_image_ext(name))
         .collect();
 
+    // Entries that can't be used (oversized, encrypted, unsupported
+    // compression) are skipped, not an error: the next best image may
+    // be fine.
     let (index, name) = settings
-        .pick_first_image(candidates)
+        .rank_images(candidates)
+        .into_iter()
+        .find(|&(i, _)| is_usable_entry(&mut archive, i))
         .ok_or("archive contains no (small enough) image files")?;
 
     // The size filter above only saw the size the entry declares. The
@@ -119,7 +120,10 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{read_first_image, tests::make_tiny_png};
+    use super::super::{
+        read_first_image,
+        tests::{CountingReader, make_tiny_png},
+    };
     use crate::settings::Settings;
     use std::io::Cursor;
 
@@ -180,6 +184,31 @@ mod tests {
             w.finish().unwrap();
         }
         Cursor::new(buf)
+    }
+
+    #[test]
+    fn zip_io_does_not_grow_with_every_entry() {
+        let page = vec![0u8; 20_000];
+        let names: Vec<String> = (0..1000).map(|i| format!("book/{i:04}.png")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &page[..])).collect();
+        let (reader, stats) = CountingReader::new(build_zip(&entries));
+        read_first_image(reader, &Settings::default()).expect("zip read");
+        // The `zip` crate asks for the stream position once per entry;
+        // anything beyond that means we are visiting the entries.
+        assert!(stats.calls.get() < 1_200, "{} calls", stats.calls.get());
+        assert!(stats.bytes.get() < 300_000, "{} bytes", stats.bytes.get());
+    }
+
+    #[test]
+    fn zip_skips_an_unusable_best_candidate() {
+        // Mark the first entry as encrypted in the central directory.
+        let mut zip = build_zip(&[("a.png", b"first"), ("b.png", b"second")]).into_inner();
+        let header = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[header + 8] |= 1;
+        let (name, bytes) =
+            read_first_image(Cursor::new(zip), &Settings::default()).expect("zip read");
+        assert_eq!(name, "b.png");
+        assert_eq!(bytes, b"second");
     }
 
     /// Hand-build a single-entry stored ZIP whose entry name is the raw

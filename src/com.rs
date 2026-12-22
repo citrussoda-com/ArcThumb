@@ -39,7 +39,7 @@ fn try_generate_thumbnail(
     stream: IStream,
     cx: u32,
 ) -> std::result::Result<HBITMAP, Box<dyn StdError>> {
-    let settings = settings::current();
+    let settings = &settings::current();
 
     // Recover the on-disk extension (when the host exposes a name on
     // the stream) so the identification label can read "CBZ" instead
