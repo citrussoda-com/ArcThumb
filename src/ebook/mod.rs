@@ -13,3 +13,4 @@
 pub mod epub;
 pub mod fb2;
 pub mod mobi;
+mod xml;

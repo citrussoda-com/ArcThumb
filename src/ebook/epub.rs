@@ -26,10 +26,10 @@
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
-use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader;
 
+use super::xml::{attr_value, local_name_eq};
 use crate::limits;
 
 /// Cap on `container.xml` and the OPF. Both are small XML documents;
@@ -161,41 +161,6 @@ fn read_entry_to_string<R: Read + Seek>(
     String::from_utf8(bytes).ok()
 }
 
-/// Strip an XML namespace prefix (`opf:item` → `item`). EPUB OPF
-/// files often use a namespace prefix and we don't want to do real
-/// namespace resolution for two-tag matching.
-fn strip_namespace(name: &str) -> &str {
-    match name.find(':') {
-        Some(idx) => &name[idx + 1..],
-        None => name,
-    }
-}
-
-/// True if `e`'s tag name (with any namespace prefix stripped) equals
-/// `expected`. Inlined as a helper because the borrow checker needs
-/// the `QName` to live in a named local while we look at its bytes.
-fn local_name_eq(e: &BytesStart, expected: &str) -> bool {
-    let qname = e.name();
-    strip_namespace(qname.as_ref()) == expected
-}
-
-/// Find the value of an attribute by local name (namespace prefixes
-/// stripped). Decodes XML character entities so paths containing
-/// `&amp;` round-trip correctly.
-fn attr_value(e: &BytesStart, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        let attr_qname = attr.key;
-        let attr_local = strip_namespace(attr_qname.as_ref());
-        if attr_local == key {
-            return attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map(|cow| cow.into_owned());
-        }
-    }
-    None
-}
-
 /// Parse `META-INF/container.xml` and return the `full-path` of the
 /// first `<rootfile>` (the OPF). Container.xml can technically list
 /// multiple rootfiles for "renditions" but in practice EPUBs use
@@ -222,7 +187,7 @@ fn parse_container_xml(xml: &str) -> Option<String> {
 /// `None` if `e` is not a `<rootfile>` or has no `full-path`. Lifted
 /// out of `parse_container_xml` so the caller's match arm stays flat.
 fn rootfile_full_path(e: &BytesStart) -> Option<String> {
-    if !local_name_eq(e, "rootfile") {
+    if !local_name_eq(e.name(), "rootfile") {
         return None;
     }
     attr_value(e, "full-path")
@@ -244,9 +209,9 @@ fn find_cover_href(xml: &str) -> Option<String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
-                if local_name_eq(&e, "item") {
+                if local_name_eq(e.name(), "item") {
                     handle_item(&e, &mut items, &mut epub3_cover_href);
-                } else if local_name_eq(&e, "meta") {
+                } else if local_name_eq(e.name(), "meta") {
                     handle_meta(&e, &mut epub2_cover_id);
                 }
             }
