@@ -73,6 +73,18 @@ pub fn try_extract_cover(xml_bytes: &[u8]) -> Option<(String, Vec<u8>)> {
 // XML parsing helpers
 // =============================================================================
 
+/// A reader that puts up with end tags that are missing or in the wrong
+/// order. Hand-edited books have them in the body text, and by default
+/// the first one would stop us before we reach the `<binary>` elements,
+/// which come last.
+fn lenient_reader(xml: &str) -> Reader<&[u8]> {
+    let mut reader = Reader::from_str(xml);
+    let config = reader.config_mut();
+    config.check_end_names = false;
+    config.allow_unmatched_ends = true;
+    reader
+}
+
 /// Strip an XML namespace prefix (`l:href` → `href`).
 fn strip_namespace(name: &str) -> &str {
     match name.find(':') {
@@ -109,7 +121,7 @@ fn attr_value(e: &BytesStart, key: &str) -> Option<String> {
 // =============================================================================
 
 fn find_cover_id(xml: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = lenient_reader(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -120,8 +132,16 @@ fn find_cover_id(xml: &str) -> Option<String> {
 
     loop {
         match reader.read_event_into(&mut buf) {
+            // `<image …></image>` arrives as a start tag, not as an
+            // empty element.
             Ok(Event::Start(e)) => {
                 update_section_depth(e.name(), 1, &mut in_title_info, &mut in_coverpage);
+                if in_title_info > 0
+                    && in_coverpage > 0
+                    && let Some(id) = cover_image_id(&e)
+                {
+                    return Some(id);
+                }
             }
             Ok(Event::End(e)) => {
                 update_section_depth(e.name(), -1, &mut in_title_info, &mut in_coverpage);
@@ -191,7 +211,7 @@ fn extract_binary_matching<F>(xml: &str, matcher: F) -> Option<(String, Vec<u8>)
 where
     F: Fn(&str, Option<&str>) -> bool,
 {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = lenient_reader(xml);
     // We must NOT trim text inside <binary> or quick-xml will
     // collapse whitespace runs in ways that change base64 padding.
     // We strip whitespace ourselves in `BinaryCollector::finish`.
@@ -831,5 +851,35 @@ mod tests {
         // id had no dot, so synthesize_filename appended the
         // content-type-derived extension.
         assert_eq!(name, "cover.png");
+    }
+
+    #[test]
+    fn cover_image_written_with_an_end_tag_is_found() {
+        assert_eq!(cover_of("<image l:href=\"#c\"></image>", ""), b"cover");
+    }
+
+    #[test]
+    fn broken_nesting_in_the_body_does_not_hide_the_cover() {
+        for body in [
+            "<p><b>a</p></b>",
+            "<p>a</p></p>",
+            "<p><b>a</p>",
+            "</x></y></z></w></v>",
+        ] {
+            assert_eq!(cover_of("<image l:href=\"#c\"/>", body), b"cover", "{body}");
+        }
+    }
+
+    /// Extract from a book with two images, the cover being the second.
+    fn cover_of(image: &str, body: &str) -> Vec<u8> {
+        let xml = format!(
+            "<FictionBook xmlns:l=\"x\"><description><title-info><coverpage>{image}</coverpage>\
+             </title-info></description><body>{body}</body>\
+             <binary id=\"o\" content-type=\"image/png\">{}</binary>\
+             <binary id=\"c\" content-type=\"image/png\">{}</binary></FictionBook>",
+            BASE64.encode("other"),
+            BASE64.encode("cover"),
+        );
+        try_extract_cover(xml.as_bytes()).expect("cover").1
     }
 }
