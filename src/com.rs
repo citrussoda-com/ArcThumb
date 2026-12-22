@@ -168,18 +168,29 @@ impl IClassFactory_Impl for ArcThumbClassFactory_Impl {
 /// `stream` is populated by `IInitializeWithStream::Initialize`, then
 /// consumed (eventually) by `IThumbnailProvider::GetThumbnail`. Phase 1
 /// stores it but never reads from it.
-#[implement(IThumbnailProvider, IInitializeWithStream)]
+///
+/// `Agile = false` keeps COM from handing this object directly to other
+/// apartments; see the `Send`/`Sync` impls below.
+#[implement(IThumbnailProvider, IInitializeWithStream, Agile = false)]
 #[derive(Default)]
 pub struct ArcThumbProvider {
     stream: RefCell<Option<IStream>>,
 }
+
+// SAFETY: `#[implement]` requires `Send + Sync`, but `stream` is neither.
+// The class is registered with `ThreadingModel = "Apartment"` and is not
+// agile, so COM creates it in an STA and marshals every call from another
+// apartment, including the final `Release`, to that thread. The fields
+// are therefore only ever touched by one thread.
+unsafe impl Send for ArcThumbProvider {}
+unsafe impl Sync for ArcThumbProvider {}
 
 impl IInitializeWithStream_Impl for ArcThumbProvider_Impl {
     fn Initialize(&self, pstream: Ref<'_, IStream>, _grfmode: u32) -> Result<()> {
         // Initialize is trivial but we still guard it: the #[implement]
         // glue calls it across the COM ABI, so a panic here would be UB.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            *self.this.stream.borrow_mut() = pstream.cloned();
+            *self.stream.borrow_mut() = pstream.cloned();
             Ok(())
         }));
         match result {
@@ -233,7 +244,7 @@ impl ArcThumbProvider_Impl {
         // defensive.
         let size = clamp_thumbnail_size(cx);
 
-        let stream = self.this.stream.borrow().clone().ok_or_else(|| {
+        let stream = self.stream.borrow().clone().ok_or_else(|| {
             alog!("  no stream attached");
             windows::core::Error::from_hresult(E_FAIL)
         })?;

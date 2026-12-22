@@ -105,7 +105,16 @@ impl IClassFactory_Impl for ArcThumbPreviewClassFactory_Impl {
 ///
 /// All mutable state lives behind interior-mutability primitives so
 /// the COM trait methods can mutate it through `&self`.
-#[implement(IPreviewHandler, IInitializeWithStream, IObjectWithSite, IOleWindow)]
+///
+/// `Agile = false` keeps COM from handing this object directly to other
+/// apartments; see the `Send`/`Sync` impls below.
+#[implement(
+    IPreviewHandler,
+    IInitializeWithStream,
+    IObjectWithSite,
+    IOleWindow,
+    Agile = false
+)]
 #[derive(Default)]
 pub struct ArcThumbPreviewHandler {
     /// IStream stashed by `Initialize`. Consumed by `DoPreview`.
@@ -127,6 +136,14 @@ pub struct ArcThumbPreviewHandler {
     /// resize. Freed via `CachedBitmap::Drop`.
     pub(crate) cache: RefCell<Option<CachedBitmap>>,
 }
+
+// SAFETY: `#[implement]` requires `Send + Sync`, but the fields below are
+// thread-affine. As with `com::ArcThumbProvider`, the class is registered
+// with `ThreadingModel = "Apartment"` and is not agile, so COM marshals
+// every call, including the final `Release`, to the STA that created it.
+// The child window's WM_PAINT handler runs on that same thread.
+unsafe impl Send for ArcThumbPreviewHandler {}
+unsafe impl Sync for ArcThumbPreviewHandler {}
 
 impl Drop for ArcThumbPreviewHandler {
     /// Safety net: if a host releases us without calling `Unload`,
@@ -168,7 +185,7 @@ fn guard<F: FnOnce() -> Result<()>>(label: &str, f: F) -> Result<()> {
 impl IInitializeWithStream_Impl for ArcThumbPreviewHandler_Impl {
     fn Initialize(&self, pstream: Ref<'_, IStream>, _grfmode: u32) -> Result<()> {
         guard("Preview::Initialize", || {
-            *self.this.stream.borrow_mut() = pstream.cloned();
+            *self.stream.borrow_mut() = pstream.cloned();
             Ok(())
         })
     }
@@ -181,7 +198,7 @@ impl IInitializeWithStream_Impl for ArcThumbPreviewHandler_Impl {
 impl IObjectWithSite_Impl for ArcThumbPreviewHandler_Impl {
     fn SetSite(&self, punksite: Ref<'_, IUnknown>) -> Result<()> {
         guard("Preview::SetSite", || {
-            *self.this.site.borrow_mut() = punksite.cloned();
+            *self.site.borrow_mut() = punksite.cloned();
             Ok(())
         })
     }
@@ -193,7 +210,7 @@ impl IObjectWithSite_Impl for ArcThumbPreviewHandler_Impl {
             }
             unsafe {
                 *ppvsite = std::ptr::null_mut();
-                let site = self.this.site.borrow();
+                let site = self.site.borrow();
                 match site.as_ref() {
                     Some(unk) => unk.query(&*riid, ppvsite).ok(),
                     None => Err(E_NOINTERFACE.into()),
@@ -210,7 +227,7 @@ impl IObjectWithSite_Impl for ArcThumbPreviewHandler_Impl {
 impl IOleWindow_Impl for ArcThumbPreviewHandler_Impl {
     fn GetWindow(&self) -> Result<HWND> {
         // No need for catch_unwind here — pure field load.
-        Ok(self.this.child_hwnd.get())
+        Ok(self.child_hwnd.get())
     }
 
     fn ContextSensitiveHelp(&self, _fentermode: BOOL) -> Result<()> {
@@ -226,15 +243,15 @@ impl IOleWindow_Impl for ArcThumbPreviewHandler_Impl {
 impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
     fn SetWindow(&self, hwnd: HWND, prc: *const RECT) -> Result<()> {
         guard("Preview::SetWindow", || {
-            self.this.parent_hwnd.set(hwnd);
+            self.parent_hwnd.set(hwnd);
             if !prc.is_null() {
-                self.this.rect.set(unsafe { *prc });
+                self.rect.set(unsafe { *prc });
             }
             // If the child window already exists (re-parenting case),
             // move it under the new parent and resize.
-            let child = self.this.child_hwnd.get();
+            let child = self.child_hwnd.get();
             if !child.is_invalid() && !hwnd.is_invalid() {
-                let r = self.this.rect.get();
+                let r = self.rect.get();
                 unsafe {
                     let _ = SetParent(child, Some(hwnd));
                     let _ = MoveWindow(
@@ -257,8 +274,8 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
                 return Err(E_POINTER.into());
             }
             let r = unsafe { *prc };
-            self.this.rect.set(r);
-            let child = self.this.child_hwnd.get();
+            self.rect.set(r);
+            let child = self.child_hwnd.get();
             if !child.is_invalid() {
                 unsafe {
                     let _ = MoveWindow(
@@ -280,7 +297,6 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
         guard("Preview::DoPreview", || {
             // 1. Take the stream out so we can consume it.
             let stream = self
-                .this
                 .stream
                 .borrow_mut()
                 .take()
@@ -303,15 +319,15 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
                 img.height(),
                 name
             );
-            *self.this.source.borrow_mut() = Some(img);
+            *self.source.borrow_mut() = Some(img);
 
             // 3. Create the child window if we don't have one yet.
-            if self.this.child_hwnd.get().is_invalid() {
+            if self.child_hwnd.get().is_invalid() {
                 self.create_child_window()?;
             } else {
                 // Re-use existing window — just trigger a repaint.
                 unsafe {
-                    let _ = InvalidateRect(Some(self.this.child_hwnd.get()), None, true);
+                    let _ = InvalidateRect(Some(self.child_hwnd.get()), None, true);
                 }
             }
             Ok(())
@@ -321,23 +337,23 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
     fn Unload(&self) -> Result<()> {
         // Unload must always succeed; swallow any internal failure.
         let _ = guard("Preview::Unload", || {
-            let hwnd = self.this.child_hwnd.replace(HWND::default());
+            let hwnd = self.child_hwnd.replace(HWND::default());
             if !hwnd.is_invalid() {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
                 }
             }
-            *self.this.cache.borrow_mut() = None;
-            *self.this.source.borrow_mut() = None;
-            *self.this.stream.borrow_mut() = None;
+            *self.cache.borrow_mut() = None;
+            *self.source.borrow_mut() = None;
+            *self.stream.borrow_mut() = None;
             Ok(())
         });
         Ok(())
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let child = self.this.child_hwnd.get();
+        let child = self.child_hwnd.get();
         if child.is_invalid() {
             return Err(windows::core::Error::from_hresult(S_FALSE));
         }
@@ -368,7 +384,7 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
 
 impl ArcThumbPreviewHandler_Impl {
     fn create_child_window(&self) -> Result<()> {
-        let parent = self.this.parent_hwnd.get();
+        let parent = self.parent_hwnd.get();
         if parent.is_invalid() {
             return Err(windows::core::Error::from_hresult(E_FAIL));
         }
@@ -376,13 +392,13 @@ impl ArcThumbPreviewHandler_Impl {
         if atom == 0 {
             return Err(windows::core::Error::from_hresult(E_FAIL));
         }
-        let r = self.this.rect.get();
+        let r = self.rect.get();
         let width = (r.right - r.left).max(1);
         let height = (r.bottom - r.top).max(1);
 
-        // Pass a pointer to the user struct (`self.this`) so the
+        // Pass a pointer to the user struct (the target of our `Deref`) so the
         // window proc can recover us via GWLP_USERDATA in WM_NCCREATE.
-        let user_ptr: *const ArcThumbPreviewHandler = &self.this as *const ArcThumbPreviewHandler;
+        let user_ptr: *const ArcThumbPreviewHandler = &**self;
 
         let hinstance: HINSTANCE = unsafe {
             GetModuleHandleW(None)
@@ -411,7 +427,7 @@ impl ArcThumbPreviewHandler_Impl {
             windows::core::Error::from_hresult(E_FAIL)
         })?;
 
-        self.this.child_hwnd.set(hwnd);
+        self.child_hwnd.set(hwnd);
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, true);
         }
