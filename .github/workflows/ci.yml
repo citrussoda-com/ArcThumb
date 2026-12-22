@@ -3,10 +3,11 @@
 # Runs only on windows-latest because ArcThumb is a Windows shell
 # extension and there is no point compiling it elsewhere.
 #
-# The work is split into three jobs that run in parallel, so the
-# wall-clock time is the slowest job (the LTO release build) rather
-# than the sum of everything. The repository is public, so parallel
-# Windows jobs cost nothing extra.
+# Lint, test and the release build run in parallel. The installer job
+# then takes the installer made from the release build and runs it, so
+# packaging problems show up here and not in release.yml, which only
+# runs on main. The repository is public, so parallel Windows jobs cost
+# nothing extra.
 #
 # Clippy runs with `-D warnings`: the codebase is warning-clean and
 # any new warning fails the build.
@@ -98,3 +99,46 @@ jobs:
       # and can't be cached; that is why this has its own job.
       - name: Build
         run: cargo build --release
+
+      # Same action and options as release.yml.
+      - name: Build Inno Setup installer
+        uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05 # v1.3.0
+        with:
+          path: installer/arcthumb.iss
+          options: /O+
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: ArcThumb-Setup
+          path: target/installer/ArcThumb-Setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  installer:
+    name: Installer
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Reads the `test` job's cache; saves nothing.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+
+      - name: Download installer
+        uses: actions/download-artifact@v8
+        with:
+          name: ArcThumb-Setup
+          path: target/installer
+
+      - name: Install, upgrade and uninstall
+        run: cargo test --test shell_e2e -- --ignored --nocapture installer
