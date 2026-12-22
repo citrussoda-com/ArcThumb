@@ -1,4 +1,5 @@
-# CI: build, test, format and clippy on every push and PR.
+# CI: build, test, format and clippy on every push and PR, plus twice
+# a week on develop to keep the build cache warm.
 #
 # Runs only on windows-latest because ArcThumb is a Windows shell
 # extension and there is no point compiling it elsewhere.
@@ -18,6 +19,14 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  # Keep the build cache alive. GitHub deletes caches that go unused for
+  # 7 days, and only develop saves them (see `save-if` below), so after a
+  # quiet week every PR used to rebuild from scratch (10+ min instead of
+  # 4-6). Scheduled runs use the default branch, develop: they touch the
+  # existing cache, or save a new one if it is gone or Rust was updated.
+  # Mondays and Thursdays 03:17 JST, ahead of the weekly dependabot PRs.
+  schedule:
+    - cron: "17 18 * * 0,3"
 
 # Avoid spending CI minutes on stale pushes.
 concurrency:
