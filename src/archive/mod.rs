@@ -21,6 +21,8 @@ mod sevenz;
 mod tar;
 mod zip;
 
+pub use rar::remove_temp_files;
+
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;

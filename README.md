@@ -55,7 +55,11 @@ JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust 
 
 Download `ArcThumb-Setup.exe` from [Releases](https://github.com/citrussoda-com/ArcThumb/releases) and run it. By default the installer is per-user, so Windows will not prompt for admin rights. Right-click the installer and choose **Run as administrator** (or accept the UAC dialog) to install machine-wide instead — required when Explorer runs at high integrity, such as Windows Sandbox or some enterprise lockdowns. New files get thumbnails immediately. The preview pane is enabled by default; press `Alt+P` in Explorer to open it.
 
-To uninstall, use **Settings → Apps → Installed apps**, find `ArcThumb`, and remove it. Both files and registry entries are cleaned up.
+To uninstall, use **Settings → Apps → Installed apps**, find `ArcThumb`, and remove it. The program files, the shell extension's registry entries, and any temporary files left by an interrupted RAR thumbnail are removed. Your settings stay in `HKCU\Software\ArcThumb`, so reinstalling picks them up again. To remove them as well, run this in PowerShell after uninstalling:
+
+```powershell
+Remove-Item -Path 'HKCU:\Software\ArcThumb' -Recurse
+```
 
 ## Configuration
 

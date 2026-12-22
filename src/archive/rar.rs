@@ -23,7 +23,10 @@ pub(super) fn rar_offer_images<R: Read>(
     // where Explorer may have crashed mid-extraction.
     // Once per process is enough, and `%TEMP%` can hold thousands of files.
     static CLEANUP: Once = Once::new();
-    CLEANUP.call_once(cleanup_stale_temp_files);
+    CLEANUP.call_once(|| {
+        let max_age = Duration::from_secs(limits::TEMP_FILE_MAX_AGE_SECS);
+        sweep_temp_files(&std::env::temp_dir(), Some(max_age));
+    });
 
     let temp_path = make_temp_path("rar");
     // RAII: always delete the temp file when this function returns.
@@ -127,19 +130,23 @@ fn make_temp_path(ext: &str) -> PathBuf {
     Path::new(&std::env::temp_dir()).join(name)
 }
 
-/// Delete `arcthumb_*` temp files older than `TEMP_FILE_MAX_AGE_SECS`.
+/// Delete every spooled archive in this user's `%TEMP%`, whatever its
+/// age. For the uninstaller: after it runs there is no next thumbnail
+/// request to sweep up orphans. Best effort.
+pub fn remove_temp_files() {
+    sweep_temp_files(&std::env::temp_dir(), None);
+}
+
+/// Delete the `arcthumb_*` temp files in `temp_dir` that are older than
+/// `max_age`, or all of them when it is `None`.
 ///
 /// Normally the `TempGuard` RAII in `rar_offer_images` cleans up
 /// after itself. But if Explorer is killed (task manager, crash)
 /// mid-extraction, the temp file leaks. This function sweeps those
-/// up on a process's first RAR thumbnail request — best-effort, all
-/// errors are silently ignored.
-fn cleanup_stale_temp_files() {
-    let temp_dir = std::env::temp_dir();
-    let now = SystemTime::now();
-    let max_age = Duration::from_secs(limits::TEMP_FILE_MAX_AGE_SECS);
-
-    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
+/// up on a process's first RAR thumbnail request and on uninstall —
+/// best-effort, all errors are silently ignored.
+fn sweep_temp_files(temp_dir: &Path, max_age: Option<Duration>) {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -150,18 +157,21 @@ fn cleanup_stale_temp_files() {
         if !name_str.starts_with("arcthumb_") {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        if let Ok(age) = now.duration_since(modified)
-            && age > max_age
+        if let Some(max_age) = max_age
+            && !is_older_than(&entry, max_age)
         {
-            let _ = std::fs::remove_file(entry.path());
+            continue;
         }
+        let _ = std::fs::remove_file(entry.path());
     }
+}
+
+/// False when the age can't be read, so the file is left alone.
+fn is_older_than(entry: &std::fs::DirEntry, max_age: Duration) -> bool {
+    entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > max_age))
 }
 
 #[cfg(test)]
@@ -169,6 +179,7 @@ mod tests {
     use super::super::{read_first_image, tests::make_tiny_png};
     use crate::settings::Settings;
     use std::io::Cursor;
+    use std::time::{Duration, SystemTime};
 
     #[test]
     fn detect_rar4() {
@@ -347,6 +358,43 @@ mod tests {
                 .unwrap_or_else(|e| panic!("rar ext {ext} solo-enabled failed: {e}"));
             assert_eq!(name, entry);
         }
+    }
+
+    /// Fill a fresh directory with an old orphan, a recent one and an
+    /// unrelated file, sweep it, and return the names left behind.
+    fn names_after_sweep(tag: &str, max_age: Option<Duration>) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("arcthumb-sweep-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["arcthumb_old.rar", "arcthumb_new.rar", "other.rar"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("arcthumb_old.rar"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+
+        super::sweep_temp_files(&dir, max_age);
+
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        left
+    }
+
+    #[test]
+    fn sweep_with_max_age_keeps_recent_files() {
+        let left = names_after_sweep("aged", Some(Duration::from_secs(3600)));
+        assert_eq!(left, ["arcthumb_new.rar", "other.rar"]);
+    }
+
+    #[test]
+    fn sweep_without_max_age_removes_every_spooled_archive() {
+        assert_eq!(names_after_sweep("all", None), ["other.rar"]);
     }
 
     #[test]

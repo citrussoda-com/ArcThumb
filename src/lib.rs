@@ -33,6 +33,7 @@ use windows::Win32::Foundation::{E_FAIL, E_POINTER, S_FALSE, S_OK};
 use windows::Win32::System::Com::IClassFactory;
 use windows::core::{GUID, HRESULT, Interface};
 
+pub use archive::remove_temp_files;
 pub use com::CLSID_ARCTHUMB_PROVIDER;
 pub use preview::CLSID_ARCTHUMB_PREVIEW;
 
