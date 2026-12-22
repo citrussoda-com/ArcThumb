@@ -1,0 +1,54 @@
+# E2E: register arcthumb.dll on a real Windows runner and have the
+# Windows shell call it, the way Explorer does.
+#
+# Slower than the regular CI, so it does not run on every PR. It starts
+# when the `e2e` label is added to a PR (or by hand from the Actions
+# tab). Later pushes do not start it again: remove the label and add it
+# back to re-run.
+
+name: E2E
+
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Adding some other label must not cancel a running E2E, so those
+  # (skipped) runs get a group of their own.
+  group: e2e-${{ github.ref }}-${{ github.event.label.name || 'manual' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  shell:
+    name: Shell integration
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'e2e'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Never saved here: only develop writes caches (see ci.yml).
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build
+        run: |
+          cargo build --lib
+          cargo test --test shell_e2e --no-run
+
+      # One thread: the tests share the machine-wide registration.
+      - name: Test
+        run: cargo test --test shell_e2e -- --ignored --test-threads=1 --nocapture
