@@ -47,5 +47,6 @@ jobs:
           cargo test --test shell_e2e --no-run
 
       # One thread: the tests share the machine-wide registration.
+      # ci.yml runs the installer test, because it has the release build.
       - name: Test
-        run: cargo test --test shell_e2e -- --ignored --test-threads=1 --nocapture
+        run: cargo test --test shell_e2e -- --ignored --test-threads=1 --nocapture --skip installer
