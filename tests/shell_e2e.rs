@@ -40,7 +40,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowThreadProcessId, IsWindow, MSG,
-    PM_REMOVE, PeekMessageW, TranslateMessage, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    PM_REMOVE, PeekMessageW, TranslateMessage, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{HSTRING, IUnknown, Interface, Result, w};
 
@@ -332,7 +333,9 @@ fn preview_pane_shows_cover() {
             WS_EX_TOPMOST,
             w!("STATIC"),
             w!("ArcThumb E2E"),
-            WS_POPUP | WS_VISIBLE,
+            // Without WS_CLIPCHILDREN our own painting would cover the
+            // preview.
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
             0,
             0,
             SIDE,
@@ -344,6 +347,7 @@ fn preview_pane_shows_cover() {
         )
     }
     .expect("CreateWindowExW");
+    pump_messages(Duration::from_millis(100));
     let rect = RECT {
         left: 0,
         top: 0,
