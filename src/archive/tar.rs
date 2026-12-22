@@ -1,5 +1,6 @@
-//! TAR / CBT backend — via `tar` crate, Read only (we use Seek to
-//! rewind between listing and extraction passes).
+//! TAR / CBT backend — via `tar` crate. TAR has no index, so finding
+//! the entries means walking from header to header; we seek over the
+//! file data in between instead of reading through it.
 
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
@@ -19,7 +20,7 @@ pub(super) fn tar_read_first_image<R: Read + Seek>(
         reader.seek(SeekFrom::Start(0))?;
         let mut archive = tar::Archive::new(&mut reader);
         let mut candidates: Vec<(usize, String)> = Vec::new();
-        for (index, entry) in archive.entries()?.enumerate() {
+        for (index, entry) in archive.entries_with_seek()?.enumerate() {
             if index >= limits::MAX_ARCHIVE_ENTRIES {
                 return Err(format!(
                     "archive has too many entries (> {} limit)",
@@ -53,7 +54,7 @@ pub(super) fn tar_read_first_image<R: Read + Seek>(
     // with the same name can't stand in for the one that was picked.
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = tar::Archive::new(&mut reader);
-    for (index, entry) in archive.entries()?.enumerate() {
+    for (index, entry) in archive.entries_with_seek()?.enumerate() {
         let entry = entry?;
         if index == target_index {
             let size = entry.size();
@@ -67,7 +68,7 @@ pub(super) fn tar_read_first_image<R: Read + Seek>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::read_first_image;
+    use super::super::{read_first_image, tests::CountingReader};
     use crate::settings::Settings;
     use std::io::Cursor;
 
@@ -147,6 +148,18 @@ mod tests {
             "lossy name keeps the extension: {name}"
         );
         assert_eq!(bytes, b"image bytes");
+    }
+
+    #[test]
+    fn tar_listing_seeks_over_file_data() {
+        let page = vec![0u8; 200_000];
+        let names: Vec<String> = (0..20).map(|i| format!("p{i:02}.png")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &page[..])).collect();
+        let (reader, stats) = CountingReader::new(build_tar(&entries));
+        let (_, bytes) = read_first_image(reader, &Settings::default()).expect("tar read");
+        assert_eq!(bytes.len(), page.len());
+        // One page plus headers, not all twenty pages.
+        assert!(stats.bytes.get() < 2 * page.len() as u64);
     }
 
     #[test]

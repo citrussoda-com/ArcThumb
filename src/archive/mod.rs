@@ -3,7 +3,7 @@
 //!
 //! Supported formats:
 //! - **ZIP** (`PK\x03\x04`) — via `zip` crate, direct Read+Seek
-//! - **7z**  (`7z\xBC\xAF\x27\x1C`) — via `sevenz-rust`, direct Read+Seek
+//! - **7z**  (`7z\xBC\xAF\x27\x1C`) — via `sevenz-rust2`, direct Read+Seek
 //! - **RAR** (`Rar!\x1A\x07\x00` / `Rar!\x1A\x07\x01\x00`) — via `unrar`,
 //!   which insists on a file path, so we spool the stream to `%TEMP%`.
 //! - **TAR/CBT** (`ustar` at offset 257) — via `tar` crate, Read only
@@ -337,6 +337,48 @@ mod tests {
     // ---------------------------------------------------------------
     // Shared test helpers (used by sub-module tests)
     // ---------------------------------------------------------------
+
+    /// What a [`CountingReader`] was asked to do.
+    #[derive(Default)]
+    pub(crate) struct ReadStats {
+        pub calls: std::cell::Cell<u64>,
+        pub bytes: std::cell::Cell<u64>,
+    }
+
+    /// In-memory reader that counts its calls (reads and seeks) and the
+    /// bytes read. Explorer's `IStream` can sit behind a cross-process
+    /// call or a network share, so the backends must not be chatty.
+    pub(crate) struct CountingReader {
+        inner: Cursor<Vec<u8>>,
+        stats: std::rc::Rc<ReadStats>,
+    }
+
+    impl CountingReader {
+        pub(crate) fn new(inner: Cursor<Vec<u8>>) -> (Self, std::rc::Rc<ReadStats>) {
+            let stats = std::rc::Rc::new(ReadStats::default());
+            let reader = Self {
+                inner,
+                stats: stats.clone(),
+            };
+            (reader, stats)
+        }
+    }
+
+    impl Read for CountingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.stats.calls.set(self.stats.calls.get() + 1);
+            self.stats.bytes.set(self.stats.bytes.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    impl Seek for CountingReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.stats.calls.set(self.stats.calls.get() + 1);
+            self.inner.seek(pos)
+        }
+    }
 
     /// Build a tiny PNG via the `image` crate so the fixtures
     /// contain plausible image bytes.
