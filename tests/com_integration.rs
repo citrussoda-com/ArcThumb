@@ -61,9 +61,14 @@ type DllGetClassObjectFn = unsafe extern "system" fn(
 
 /// Locate `arcthumb.dll` relative to the running test executable.
 ///
-/// Cargo lays out test binaries as `target/<profile>/deps/<name>-<hash>.exe`
-/// and the cdylib alongside `target/<profile>/arcthumb.dll`. Walking
-/// up two parents from the test exe lands us in the profile dir.
+/// The cdylib ends up at `target/<profile>/arcthumb.dll`. Where the
+/// test binary sits below that profile dir depends on the Cargo version:
+///
+/// - up to 1.99: `target/<profile>/deps/<name>-<hash>.exe`
+/// - 1.100 on:   `target/<profile>/build/<package>/<hash>/.../<name>.exe`
+///
+/// So we walk up to the `deps` or `build` directory and take its parent
+/// instead of counting a fixed number of levels.
 ///
 /// **Important**: some test runners (notably `cargo llvm-cov`) invoke
 /// `cargo test --tests`, which only builds test targets and skips the
@@ -74,11 +79,11 @@ type DllGetClassObjectFn = unsafe extern "system" fn(
 /// black-box pass/fail.
 fn locate_dll() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    // <target>/<profile>/deps/com_integration-HASH.exe
     let profile_dir = exe
-        .parent() // deps/
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
         .and_then(|p| p.parent()) // <profile>/
-        .expect("test exe should be inside target/<profile>/deps/");
+        .expect("test exe should be inside target/<profile>/{deps,build}/");
     let target_dir = profile_dir
         .parent() // target/  (or target/llvm-cov-target/)
         .expect("profile dir should have a parent")
