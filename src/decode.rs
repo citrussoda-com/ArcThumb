@@ -20,11 +20,10 @@
 use std::error::Error;
 use std::io::Cursor;
 
-#[cfg(feature = "jxl")]
-use image::ImageDecoder;
-use image::{DynamicImage, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use crate::limits;
+use crate::{alog, limits};
 
 /// Decode image bytes into a full-resolution `DynamicImage`,
 /// dispatching by filename extension. The format is still verified
@@ -67,8 +66,13 @@ pub fn decode_for_thumbnail(
     }
     let _ = name;
 
-    if let Some(img) = try_decode_jpeg_scaled(bytes, target_px)? {
-        return Ok(img);
+    match try_decode_jpeg_scaled(bytes, target_px) {
+        Ok(Some(img)) => return Ok(img),
+        Ok(None) => {}
+        // `jpeg-decoder` rejects files the `image` crate still decodes,
+        // most commonly ones cut off before the end. The generic path
+        // enforces the same limits, so retrying there is safe.
+        Err(e) => alog!("  scaled JPEG decode failed, retrying: {e}"),
     }
     decode_via_image_crate(bytes)
 }
@@ -95,8 +99,8 @@ fn is_jpeg(bytes: &[u8]) -> bool {
 ///
 /// Returns `Ok(None)` when the input isn't JPEG (magic bytes don't
 /// match) or when the source's pixel format isn't one we can map
-/// to a `DynamicImage` losslessly — the caller then falls through
-/// to the generic `image`-crate decoder. Decode errors propagate.
+/// to a `DynamicImage` losslessly. On `Ok(None)` and on errors the
+/// caller falls through to the generic `image`-crate decoder.
 fn try_decode_jpeg_scaled(
     bytes: &[u8],
     target_px: u32,
@@ -170,7 +174,7 @@ fn try_decode_jpeg_scaled(
 
     let pixels = decoder.decode()?;
 
-    let img = match info.pixel_format {
+    let mut img = match info.pixel_format {
         PixelFormat::RGB24 => {
             let buf: ImageBuffer<Rgb<u8>, Vec<u8>> =
                 ImageBuffer::from_raw(w, h, pixels).ok_or("JPEG RGB24 buffer size mismatch")?;
@@ -186,6 +190,9 @@ fn try_decode_jpeg_scaled(
         // back to the full-featured `image`-crate decoder for these.
         PixelFormat::L16 | PixelFormat::CMYK32 => return Ok(None),
     };
+    if let Some(orientation) = decoder.exif_data().and_then(Orientation::from_exif_chunk) {
+        img.apply_orientation(orientation);
+    }
     Ok(Some(img))
 }
 
@@ -200,7 +207,21 @@ fn make_limits() -> Limits {
 fn decode_via_image_crate(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     reader.limits(make_limits());
-    Ok(reader.decode()?)
+    let mut decoder = reader.into_decoder()?;
+
+    // `ImageReader::decode` would do this for us, but it has no way to
+    // ask for the orientation: count the output buffer against the
+    // budget and leave the decoder what remains.
+    let mut limits = make_limits();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+
+    // Cameras and phones store the sensor image as is and record how to
+    // turn it. Unreadable metadata is no reason to drop the picture.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 #[cfg(feature = "jxl")]
@@ -249,6 +270,46 @@ mod tests {
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)
             .unwrap();
         out
+    }
+
+    /// `make_jpeg` with an Exif segment that says "rotate 90° clockwise
+    /// to display" (orientation 6).
+    fn make_rotated_jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        // One IFD entry: tag 0x0112, type SHORT, count 1, value 6.
+        exif.extend_from_slice(&[0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0]);
+        exif.extend_from_slice(&[0; 4]); // no further IFD
+
+        let jpeg = make_jpeg(w, h);
+        let mut out = jpeg[..2].to_vec(); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        out.extend_from_slice(&exif);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn exif_orientation_is_applied() {
+        let bytes = make_rotated_jpeg(400, 200);
+        let full = decode_with_limits("photo.jpg", &bytes).expect("full decode");
+        assert_eq!((full.width(), full.height()), (200, 400));
+        let thumb = decode_for_thumbnail("photo.jpg", &bytes, 256).expect("thumbnail decode");
+        assert_eq!((thumb.width(), thumb.height()), (200, 400));
+        // Large enough for the scaled JPEG path to shrink it.
+        let bytes = make_rotated_jpeg(2048, 1024);
+        let thumb = decode_for_thumbnail("photo.jpg", &bytes, 128).expect("scaled decode");
+        assert!(thumb.width() < 1024 && thumb.width() < thumb.height());
+    }
+
+    #[test]
+    fn truncated_jpeg_still_decodes_for_a_thumbnail() {
+        for (w, h) in [(400, 600), (1600, 2400)] {
+            let bytes = make_jpeg(w, h);
+            let cut = &bytes[..bytes.len() * 9 / 10];
+            let img = decode_for_thumbnail("cut.jpg", cut, 256).expect("truncated JPEG");
+            assert_eq!(img.width(), w);
+        }
     }
 
     #[test]
