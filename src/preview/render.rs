@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::bitmap;
+use crate::{bitmap, resize};
 
 use super::ArcThumbPreviewHandler;
 
@@ -186,13 +186,9 @@ fn rebuild_cache(hwnd: HWND, this: &ArcThumbPreviewHandler) -> bool {
         return false;
     }
 
-    let mut resized = img
-        .resize_exact(
-            dest_w as u32,
-            dest_h as u32,
-            image::imageops::FilterType::Triangle,
-        )
-        .to_rgba8();
+    let Ok(mut resized) = resize::exact(img, dest_w as u32, dest_h as u32) else {
+        return false;
+    };
     // The cached bitmap is drawn with BitBlt, which ignores alpha, so
     // bake the window colour in behind it.
     if img.color().has_alpha() {

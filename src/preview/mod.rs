@@ -302,6 +302,19 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
                 .take()
                 .ok_or_else(|| windows::core::Error::from_hresult(E_FAIL))?;
 
+            // A host may preview several files in a row without calling
+            // `Unload`. Drop the previous image now, so that it neither
+            // stays if this file has none nor passes for the new one
+            // when both have the same size.
+            *self.source.borrow_mut() = None;
+            *self.cache.borrow_mut() = None;
+            let child = self.child_hwnd.get();
+            if !child.is_invalid() {
+                unsafe {
+                    let _ = InvalidateRect(Some(child), None, true);
+                }
+            }
+
             // 2. Reuse the existing decoder pipeline.
             let reader = ComStreamReader::new(stream);
             let first = archive::decode_first_image(
@@ -323,13 +336,9 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             *self.source.borrow_mut() = Some(img);
 
             // 3. Create the child window if we don't have one yet.
-            if self.child_hwnd.get().is_invalid() {
+            // An existing one is reused and was invalidated above.
+            if child.is_invalid() {
                 self.create_child_window()?;
-            } else {
-                // Re-use existing window — just trigger a repaint.
-                unsafe {
-                    let _ = InvalidateRect(Some(self.child_hwnd.get()), None, true);
-                }
             }
             Ok(())
         })

@@ -32,6 +32,10 @@
 # The submission itself is skipped if a PR for that version is already
 # open or merged in microsoft/winget-pkgs.
 
+# Actions are pinned to a commit because this workflow has write access
+# to the repository: a tag can be moved to other code, a commit can't.
+# Dependabot updates the hash together with the version comment.
+
 name: Release
 
 on:
@@ -49,13 +53,13 @@ jobs:
       skip: ${{ steps.gate.outputs.skip }}
     steps:
       - name: Checkout (full history)
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Compute next version
         id: version
-        uses: paulhatch/semantic-version@v6.0.7
+        uses: paulhatch/semantic-version@5ae1354e589c5a67345fb2c6e65b025ff676d7c7 # v6.0.7
         with:
           tag_prefix: "v"
           # Conventional Commits — `feat!:` or `feat(scope)!:` etc.
@@ -112,11 +116,13 @@ jobs:
 
       - name: Install Rust toolchain
         if: steps.gate.outputs.publish == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
 
       - name: Cache cargo
         if: steps.gate.outputs.publish == 'true'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Update Cargo.toml version
         if: steps.gate.outputs.publish == 'true'
@@ -140,7 +146,7 @@ jobs:
 
       - name: Build Inno Setup installer
         if: steps.gate.outputs.publish == 'true'
-        uses: Minionguyjpro/Inno-Setup-Action@v1.3.0
+        uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05 # v1.3.0
         with:
           path: installer/arcthumb.iss
           options: /O+
@@ -181,7 +187,7 @@ jobs:
 
       - name: Create GitHub Release
         if: steps.gate.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           tag_name: "v${{ steps.version.outputs.version }}"
           files: target/installer/ArcThumb-Setup.exe

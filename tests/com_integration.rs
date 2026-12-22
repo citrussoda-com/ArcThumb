@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Gdi::{
-    BITMAP, CLR_INVALID, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
+    BITMAP, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IClassFactory, IStream,
@@ -133,16 +133,17 @@ fn to_wide(path: &std::path::Path) -> Vec<u16> {
         .collect()
 }
 
-/// The colour of every pixel of [`make_tiny_png`], as GDI reports it.
-const PNG_COLOR: COLORREF = COLORREF(0x0000_00FF); // 0x00BBGGRR: red
+// GDI colours are 0x00BBGGRR.
+const RED: COLORREF = COLORREF(0x0000_00FF);
+const BLUE: COLORREF = COLORREF(0x00FF_0000);
 
 /// Build a tiny in-memory PNG so we have realistic image bytes for
 /// the archive entry. Using the `image` crate keeps the fixture
 /// self-contained and reproducible across CI machines.
-fn make_tiny_png() -> Vec<u8> {
+fn make_tiny_png(color: COLORREF) -> Vec<u8> {
     use image::{ImageBuffer, Rgba};
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_fn(4, 4, |_, _| Rgba([255, 0, 0, 255]));
+    let [r, g, b, _] = color.0.to_le_bytes();
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(4, 4, Rgba([r, g, b, 255]));
     let mut out = Vec::new();
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
@@ -151,9 +152,9 @@ fn make_tiny_png() -> Vec<u8> {
 }
 
 /// Wrap a single PNG in an in-memory ZIP and return the bytes.
-fn make_test_zip() -> Vec<u8> {
+fn make_test_zip(color: COLORREF) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
-    let png = make_tiny_png();
+    let png = make_tiny_png(color);
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
@@ -256,7 +257,7 @@ fn end_to_end_thumbnail_via_dll() {
         provider_unknown.cast().expect("cast to IThumbnailProvider");
 
     // ---- Step 6: build a fake archive stream -------------------
-    let zip_bytes = make_test_zip();
+    let zip_bytes = make_test_zip(RED);
     let stream: IStream =
         unsafe { SHCreateMemStream(Some(&zip_bytes)) }.expect("SHCreateMemStream returned None");
 
@@ -429,6 +430,25 @@ fn pump_messages() {
     }
 }
 
+/// Run the message loop until the pixel at (200, 200) of `hwnd` has the
+/// colour `expected`, for at most five seconds. Returns the last colour.
+fn wait_for_centre(hwnd: HWND, expected: COLORREF) -> COLORREF {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump_messages();
+        let color = unsafe {
+            let dc = GetDC(Some(hwnd));
+            let color = GetPixel(dc, 200, 200);
+            ReleaseDC(Some(hwnd), dc);
+            color
+        };
+        if color == expected || Instant::now() >= deadline {
+            return color;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn preview_class_factory_creates_handler() {
     let _com = ComApartment::enter();
@@ -458,7 +478,7 @@ fn preview_handler_end_to_end() {
 
     // Build the same in-memory ZIP fixture the thumbnail end-to-end
     // test uses.
-    let zip_bytes = make_test_zip();
+    let zip_bytes = make_test_zip(RED);
     let stream: IStream =
         unsafe { SHCreateMemStream(Some(&zip_bytes)) }.expect("SHCreateMemStream returned None");
     unsafe { init.Initialize(&stream, 0).expect("Initialize failed") };
@@ -489,18 +509,19 @@ fn preview_handler_end_to_end() {
     unsafe {
         let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut centre = COLORREF(CLR_INVALID);
-    while centre != PNG_COLOR && Instant::now() < deadline {
-        pump_messages();
-        std::thread::sleep(Duration::from_millis(10));
-        unsafe {
-            let dc = GetDC(Some(child));
-            centre = GetPixel(dc, 200, 200);
-            ReleaseDC(Some(child), dc);
-        }
+    let shown = wait_for_centre(child, RED);
+    assert_eq!(shown, RED, "cover never appeared in the preview");
+
+    // The next file replaces it, even without an Unload in between and
+    // with an image of the same size.
+    let next = unsafe { SHCreateMemStream(Some(&make_test_zip(BLUE))) }
+        .expect("SHCreateMemStream returned None");
+    unsafe {
+        init.Initialize(&next, 0).expect("second Initialize failed");
+        preview.DoPreview().expect("second DoPreview failed");
     }
-    assert_eq!(centre, PNG_COLOR, "cover never appeared in the preview");
+    let shown = wait_for_centre(child, BLUE);
+    assert_eq!(shown, BLUE, "preview still shows the previous file");
 
     // Unload should tear it down.
     unsafe { preview.Unload().expect("Unload failed") };

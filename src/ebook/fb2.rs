@@ -43,10 +43,11 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
 use quick_xml::reader::Reader;
+
+use super::xml::{attr_value, local_name_eq};
 
 /// Try to extract the cover image from raw FB2 document bytes.
 ///
@@ -83,37 +84,6 @@ fn lenient_reader(xml: &str) -> Reader<&[u8]> {
     config.check_end_names = false;
     config.allow_unmatched_ends = true;
     reader
-}
-
-/// Strip an XML namespace prefix (`l:href` → `href`).
-fn strip_namespace(name: &str) -> &str {
-    match name.find(':') {
-        Some(idx) => &name[idx + 1..],
-        None => name,
-    }
-}
-
-/// True if the local name (with any namespace prefix removed) of
-/// `e`'s tag matches `expected`. Takes a `QName` so it works for
-/// both `BytesStart` (open tag) and `BytesEnd` (close tag).
-fn qname_local_eq(qname: QName, expected: &str) -> bool {
-    strip_namespace(qname.as_ref()) == expected
-}
-
-/// Look up an attribute value by local name. Decodes XML character
-/// entities so e.g. `&amp;` survives the round-trip.
-fn attr_value(e: &BytesStart, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        let qname = attr.key;
-        let local = strip_namespace(qname.as_ref());
-        if local == key {
-            return attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map(|cow| cow.into_owned());
-        }
-    }
-    None
 }
 
 // =============================================================================
@@ -162,9 +132,9 @@ fn find_cover_id(xml: &str) -> Option<String> {
 /// the same name is entered (`delta = 1`) or exited (`delta = -1`).
 /// Other tags are ignored.
 fn update_section_depth(name: QName, delta: i32, in_title_info: &mut i32, in_coverpage: &mut i32) {
-    if qname_local_eq(name, "title-info") {
+    if local_name_eq(name, "title-info") {
         *in_title_info += delta;
-    } else if qname_local_eq(name, "coverpage") {
+    } else if local_name_eq(name, "coverpage") {
         *in_coverpage += delta;
     }
 }
@@ -173,7 +143,7 @@ fn update_section_depth(name: QName, delta: i32, in_title_info: &mut i32, in_cov
 /// Returns `None` if `e` is not an `<image>`, has no `href`, or
 /// resolves to the empty string after stripping the leading `#`.
 fn cover_image_id(e: &BytesStart) -> Option<String> {
-    if !qname_local_eq(e.name(), "image") {
+    if !local_name_eq(e.name(), "image") {
         return None;
     }
     let href = attr_value(e, "href")?;
@@ -266,7 +236,7 @@ impl BinaryCollector {
     where
         F: Fn(&str, Option<&str>) -> bool,
     {
-        if self.is_active() || !qname_local_eq(e.name(), "binary") {
+        if self.is_active() || !local_name_eq(e.name(), "binary") {
             return;
         }
         let Some(id) = attr_value(e, "id") else {
@@ -284,7 +254,7 @@ impl BinaryCollector {
     /// Returns `true` if `e` is the closing `</binary>` for the
     /// element we entered, signalling the caller to stop reading.
     fn try_exit(&self, e: &quick_xml::events::BytesEnd) -> bool {
-        self.is_active() && qname_local_eq(e.name(), "binary")
+        self.is_active() && local_name_eq(e.name(), "binary")
     }
 
     /// Append a chunk of `Text` or `CData` content. quick-xml hands us
@@ -580,7 +550,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Helper-level tests added with the Phase 3 refactor.
+    // Helper-level tests.
     //
     // The tests above exercise `try_extract_cover` end-to-end via small
     // FB2 strings. The tests below pin the contract of the individual
@@ -689,7 +659,7 @@ mod tests {
 
     #[test]
     fn update_section_depth_namespace_prefix_is_handled_by_qname_eq() {
-        // qname_local_eq strips namespaces, so a `fb:title-info`
+        // local_name_eq strips namespaces, so a `fb:title-info`
         // event still bumps the counter.
         let mut ti = 0;
         let mut cp = 0;

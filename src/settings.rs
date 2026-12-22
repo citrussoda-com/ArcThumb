@@ -32,8 +32,8 @@
 //! deleted on the next save; `LEGACY_IMAGE_EXT_BITS` holds the frozen
 //! bit-to-name table that migration resolves through.
 //!
-//! Users can tweak these by hand in `regedit` until a proper config
-//! GUI (Phase 4f.2) exists.
+//! `arcthumb-config` is the GUI for these values. They can also be
+//! edited by hand in `regedit`.
 
 use std::cmp::Ordering;
 
