@@ -383,52 +383,59 @@ fn preview_pane_shows_cover() {
     };
     // TEMPORARY diagnostics.
     unsafe {
-        use windows::Win32::Graphics::Gdi::{
-            GetUpdateRect, InvalidateRect, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
-        };
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::Graphics::Gdi::GetUpdateRect;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClientRect, GetParent, GetWindowRect, IsWindowVisible, SW_SHOWNA, ShowWindow,
+            IsHungAppWindow, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL,
         };
-        let dump = |when: &str| {
-            let (mut wr, mut cr, mut ur) = (RECT::default(), RECT::default(), RECT::default());
-            let _ = GetWindowRect(child, &mut wr);
-            let _ = GetClientRect(child, &mut cr);
-            let pending = GetUpdateRect(child, Some(&mut ur), false).as_bool();
-            let screen = GetDC(None);
-            let on_screen = GetPixel(screen, 200, 200).0;
-            ReleaseDC(None, screen);
+        let probe = |when: &str| {
+            let t = Instant::now();
+            let sent = SendMessageTimeoutW(
+                child,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                2000,
+                None,
+            )
+            .0;
             eprintln!(
-                "{when}: child px={:?} parent px={:?} screen px={on_screen:06x} win={wr:?} client={cr:?} pending={pending} {ur:?} visible={} parent_visible={} parent_ok={}",
+                "DIAG {when}: px={:?} WM_NULL={sent} in {:?} hung={} pending={}",
                 pixel_at(child, 200, 200),
-                pixel_at(parent, 200, 200),
-                IsWindowVisible(child).as_bool(),
-                IsWindowVisible(parent).as_bool(),
-                GetParent(child).ok() == Some(parent),
+                t.elapsed(),
+                IsHungAppWindow(child).as_bool(),
+                GetUpdateRect(child, None, false).as_bool(),
             );
         };
-        dump("after wait");
-        let _ = RedrawWindow(Some(child), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
-        pump_messages(Duration::from_millis(500));
-        dump("after redraw 1");
-        let _ = InvalidateRect(Some(child), None, true);
-        pump_messages(Duration::from_millis(500));
-        dump("after redraw 2");
-        let _ = ShowWindow(child, SW_SHOWNA);
-        pump_messages(Duration::from_millis(500));
-        dump("after show");
-        preview
-            .SetRect(&RECT {
-                left: 0,
-                top: 0,
-                right: 300,
-                bottom: 300,
-            })
-            .expect("SetRect");
-        pump_messages(Duration::from_millis(1000));
-        dump("after SetRect");
-        preview.SetRect(&rect).expect("SetRect");
-        pump_messages(Duration::from_millis(1000));
-        dump("after SetRect 2");
+        probe("start");
+        for cdb in [
+            r"C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe",
+            r"C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe",
+        ] {
+            eprintln!("DIAG cdb {cdb}: {}", Path::new(cdb).exists());
+            if Path::new(cdb).exists() {
+                let out = Command::new(cdb)
+                    .args([
+                        "-pv",
+                        "-p",
+                        &owner.to_string(),
+                        "-y",
+                        r"srv*C:\sym*https://msdl.microsoft.com/download/symbols",
+                        "-c",
+                        "~*k 40;qd",
+                    ])
+                    .output();
+                if let Ok(out) = out {
+                    eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+                }
+                break;
+            }
+        }
+        let t = Instant::now();
+        let r = ole.GetWindow();
+        eprintln!("DIAG COM call {r:?} in {:?}", t.elapsed());
+        probe("end");
     }
     assert!(is_cover(rgb), "centre pixel of the preview is {rgb:?}");
 
@@ -438,6 +445,75 @@ fn preview_pane_shows_cover() {
         "Unload left the preview window behind"
     );
     unsafe {
+        let _ = DestroyWindow(parent);
+    }
+}
+
+/// TEMPORARY control: the same harness with Windows' own text previewer.
+#[test]
+#[ignore = "diagnostics"]
+fn diag_control_txt() {
+    use windows::Win32::Graphics::Gdi::GetUpdateRect;
+    use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithFile;
+    use windows::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow};
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+    let txt = windows::core::GUID::from_u128(0x1531d583_8375_4d3f_b5fb_d23bbd169f22);
+    let handler: IUnknown = match unsafe { CoCreateInstance(&txt, None, CLSCTX_LOCAL_SERVER) } {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("DIAG control create failed: {e}");
+            return;
+        }
+    };
+    let file = TempFile::new("control.txt", b"hello hello hello");
+    let stream: IStream = unsafe { SHCreateMemStream(Some(b"hello hello hello")) }.unwrap();
+    unsafe {
+        let r = match handler.cast::<IInitializeWithStream>() {
+            Ok(i) => i.Initialize(&stream, 0),
+            Err(_) => handler
+                .cast::<IInitializeWithFile>()
+                .and_then(|i| i.Initialize(&HSTRING::from(file.0.as_os_str()), 0)),
+        };
+        eprintln!("DIAG control init {r:?}");
+        let parent = CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("STATIC"),
+            w!("control"),
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            400,
+            400,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        pump_messages(Duration::from_millis(100));
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 400,
+        };
+        let preview: IPreviewHandler = handler.cast().unwrap();
+        eprintln!(
+            "DIAG control SetWindow {:?}",
+            preview.SetWindow(parent, &rect)
+        );
+        eprintln!("DIAG control DoPreview {:?}", preview.DoPreview());
+        pump_messages(Duration::from_millis(3000));
+        let child = GetWindow(parent, GW_CHILD);
+        eprintln!("DIAG control child {child:?}");
+        if let Ok(child) = child {
+            eprintln!(
+                "DIAG control px={:?} pending={}",
+                pixel_at(child, 200, 200),
+                GetUpdateRect(child, None, false).as_bool()
+            );
+        }
+        eprintln!("DIAG control unload {:?}", preview.Unload());
         let _ = DestroyWindow(parent);
     }
 }
