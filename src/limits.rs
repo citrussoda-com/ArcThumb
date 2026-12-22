@@ -88,7 +88,8 @@ pub const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Orphaned temp files (left over from the RAR backend if Explorer
 /// was killed mid-extraction) older than this are deleted on a
-/// process's first RAR thumbnail request.
+/// process's first RAR thumbnail request. Uninstalling deletes them
+/// whatever their age.
 pub const TEMP_FILE_MAX_AGE_SECS: u64 = 3600; // 1 hour
 
 /// Minimum thumbnail side we'll produce. Explorer will never ask for

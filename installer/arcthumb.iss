@@ -39,7 +39,8 @@
 ; opens unless clicked.
 ;
 ; Pre-uninstall: silently calls `arcthumb-config.exe --uninstall`,
-; which best-effort cleans both HKCU and HKLM, then removes files.
+; which best-effort cleans both HKCU and HKLM and deletes leftover
+; temp files, then removes files. User settings are kept.
 
 #define MyAppName       "ArcThumb"
 #define MyAppVersion    "0.7.2"
