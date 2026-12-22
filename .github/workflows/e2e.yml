@@ -41,18 +41,6 @@ jobs:
           shared-key: test
           save-if: false
 
-      # TEMPORARY: find out why prevhost.exe can't be activated.
-      - name: Diagnose prevhost
-        if: always()
-        shell: pwsh
-        run: |
-          Get-ComputerInfo OsName, OsVersion, WindowsInstallationType | Format-List
-          Get-Item C:\Windows\System32\prevhost.exe, C:\Windows\SysWOW64\prevhost.exe -ErrorAction Continue | Format-List FullName, Length
-          reg query "HKLM\SOFTWARE\Classes\AppID\{534A1E02-D58F-44f0-B58B-36CBED287C7C}" /s
-          reg query "HKLM\SOFTWARE\Classes\AppID" /s /f prevhost
-          reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\PreviewHandlers"
-          exit 0
-
       - name: Build
         run: |
           cargo build --lib
