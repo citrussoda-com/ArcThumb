@@ -6,11 +6,11 @@
 [![Version](https://img.shields.io/github/v/release/citrussoda-com/ArcThumb?label=version&color=green)](https://github.com/citrussoda-com/ArcThumb/releases)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#)
 
-A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for comic book archives (ZIP, CBZ, RAR, CBR, 7Z, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
+A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for archive files (ZIP, RAR, 7Z, CBZ, CBR, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
 
 ArcThumb is inspired by [CBXShell](https://github.com/T800G/CBXShell) and [DarkThumbs](https://github.com/fire-eggs/DarkThumbs), rewritten in Rust with WebP support and Windows 10/11 as the baseline.
 
-![Explorer showing ArcThumb-generated thumbnails for comic archives and EPUB files](assets/explorer.png)
+![Explorer showing ArcThumb-generated thumbnails for archives and EPUB files](assets/explorer.png)
 
 ## Support
 
@@ -69,7 +69,7 @@ Open **ArcThumb Configuration** from the Start menu.
 
 - **Enabled extensions** turns ArcThumb on or off per file extension, for both the thumbnail and the preview pane. If another program's handler was registered for an extension, ArcThumb puts it back when you turn that extension off or uninstall.
 - **Image formats used for thumbnails** chooses which image formats (JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, JPEG XL) are eligible when picking a thumbnail from inside an archive. Disabling a format causes ArcThumb to skip files with that extension. This setting does not affect ebooks (EPUB, FB2, MOBI), which use their own metadata to locate the cover.
-- **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for comics.
+- **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for numbered images.
 - **Cover image** controls how ArcThumb treats files named `cover.*`, `folder.*`, `thumb.*`, `thumbnail.*`, or `front.*` (matched without regard to case). *Use cover if present, else first page* is the default: it picks one of those names when the archive has one and otherwise falls back to sort order. *Cover only* uses one of those names and shows no thumbnail at all when none exists, so an unrelated ZIP that happens to contain a stray image keeps the plain archive icon instead of borrowing it as a cover. *Always use first page* ignores the names and takes the first image by sort order.
 - **Enable preview pane** is a single switch that registers or unregisters the `IPreviewHandler` for every enabled extension at once.
 - **Mark archives with a coloured border** draws a frame around the thumbnail, coloured by format family (one colour for compressed archives, another for ebooks). It makes an archive cover easy to tell apart from a plain image.
@@ -228,7 +228,7 @@ If you change `assets/icon.png`, run `cargo run --example make_icon` to rebuild 
 
 ### Thumbnails don't update after installing
 
-Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a comic file before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:
+Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a folder of archives before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:
 
 ```powershell
 Stop-Process -Name explorer -Force
