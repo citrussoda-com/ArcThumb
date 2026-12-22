@@ -5,18 +5,20 @@
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 
+use super::Offer;
 use crate::limits;
 use crate::settings::Settings;
 
-pub(super) fn tar_read_first_image<R: Read + Seek>(
+pub(super) fn tar_offer_images<R: Read + Seek>(
     mut reader: R,
     settings: &Settings,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
     // Pass 1: walk the archive and collect image entries, each with
     // its position in the archive. The block scope drops the
     // `tar::Archive` (and its borrow of `reader`) before we seek for
     // pass 2.
-    let (target_index, target): (usize, String) = {
+    let ranked = {
         reader.seek(SeekFrom::Start(0))?;
         let mut archive = tar::Archive::new(&mut reader);
         let mut candidates: Vec<(usize, String)> = Vec::new();
@@ -44,26 +46,31 @@ pub(super) fn tar_read_first_image<R: Read + Seek>(
                 candidates.push((index, name));
             }
         }
-        settings
-            .pick_first_image(candidates)
-            .ok_or("archive contains no (small enough) image files")?
+        settings.rank_images(candidates)
     };
 
-    // Pass 2: walk again and extract the entry at the chosen position.
-    // Matching on position instead of on the name means a second entry
-    // with the same name can't stand in for the one that was picked.
-    reader.seek(SeekFrom::Start(0))?;
-    let mut archive = tar::Archive::new(&mut reader);
-    for (index, entry) in archive.entries_with_seek()?.enumerate() {
-        let entry = entry?;
-        if index == target_index {
-            let size = entry.size();
-            let buf = limits::read_capped(entry, size, limits::MAX_ENTRY_SIZE)?;
-            return Ok((target, buf));
+    // Pass 2: walk again and extract the entry at the chosen position,
+    // normally just for the first candidate.
+    for (index, name) in ranked {
+        if offer(&name, read_entry(&mut reader, index)).is_break() {
+            break;
         }
     }
+    Ok(())
+}
 
-    Err("tar target not found on second pass".into())
+/// Extract the entry at position `index`. Matching on position instead
+/// of on the name means a second entry with the same name can't stand
+/// in for the one that was picked.
+fn read_entry<R: Read + Seek>(reader: &mut R, index: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = tar::Archive::new(reader);
+    let entry = archive
+        .entries_with_seek()?
+        .nth(index)
+        .ok_or("tar target not found on second pass")??;
+    let size = entry.size();
+    Ok(limits::read_capped(entry, size, limits::MAX_ENTRY_SIZE)?)
 }
 
 #[cfg(test)]
@@ -243,5 +250,16 @@ mod tests {
         let tar = build_tar(&[("a.png", b"AAA"), ("b.png", b"BBB")]);
         let (name, _) = read_first_image(tar, &Settings::default()).expect("small tar should pass");
         assert!(name.ends_with(".png"));
+    }
+
+    #[test]
+    fn tar_falls_back_to_the_next_image_when_one_does_not_decode() {
+        use super::super::{decode_first_image, tests::reject_bad};
+        let tar = build_tar(&[("2.png", b"good"), ("a.txt", b"text"), ("1.png", b"bad")]);
+        let e = decode_first_image(tar, &Settings::default(), reject_bad).expect("tar read");
+        assert_eq!(
+            (e.name.as_str(), e.image.as_slice()),
+            ("2.png", b"good".as_slice())
+        );
     }
 }

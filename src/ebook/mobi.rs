@@ -30,70 +30,57 @@
 //! return `None` — the user gets the default icon instead of a
 //! broken thumbnail.
 
-use mobi::Mobi;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+
+use mobi::MobiMetadata;
 use mobi::headers::ExthRecord;
 
-/// Try to extract a cover image from raw MOBI/AZW/AZW3 file bytes.
+use crate::limits;
+
+/// Try to extract a cover image from a MOBI/AZW/AZW3 file.
+///
+/// Reads the headers and the cover record only, never the whole file.
 ///
 /// Returns `Some((synthetic_name, image_bytes))` on success, or
 /// `None` if the file isn't a parseable MOBI, has no image records,
 /// or is DRM-encumbered in a way that hides the images.
-pub fn try_extract_cover(bytes: &[u8]) -> Option<(String, Vec<u8>)> {
-    // The `mobi` crate's constructor takes `AsRef<Vec<u8>>` so we
-    // need an owned Vec on hand. The cost is one extra alloc; for
-    // a thumbnail provider on files of a few MB this is negligible
-    // compared to the I/O we're already doing.
-    let owned = bytes.to_vec();
-    let mobi = Mobi::new(&owned).ok()?;
+pub fn try_extract_cover<R: Read + Seek>(mut reader: R) -> Option<(String, Vec<u8>)> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let metadata = MobiMetadata::from_read(BufReader::new(&mut reader)).ok()?;
+    let file_len = reader.seek(SeekFrom::End(0)).ok()?;
+    let mut records = Records {
+        reader,
+        offsets: metadata
+            .records
+            .records
+            .iter()
+            .map(|r| u64::from(r.offset))
+            .collect(),
+        file_len,
+    };
 
-    // The record table is read from the file and the `mobi` crate
-    // slices the content with those offsets unchecked, so a truncated
-    // download panics inside it. Bail out before asking for records.
-    if mobi
-        .metadata
-        .records
-        .records
-        .iter()
-        .any(|record| record.offset as usize > owned.len())
-    {
-        return None;
-    }
+    // Strategy 1: explicit EXTH 201 cover hint. We've seen MOBIs in the
+    // wild where it points at a marker record (FLIS, FCIS, …) instead of
+    // an image; those go on to strategy 2.
+    // Strategy 2: first image record. Most non-EXTH MOBIs put the cover
+    // at image index 0.
+    let index = exth_cover_index(&metadata)
+        .filter(|&i| records.is_image(i))
+        .or_else(|| {
+            let first = metadata.mobi.first_image_index as usize;
+            (first..records.offsets.len()).find(|&i| records.is_image(i))
+        })?;
 
-    // Strategy 1: explicit EXTH 201 cover hint.
-    if let Some(cover) = extract_via_exth(&mobi) {
-        return Some(cover);
-    }
-
-    // Strategy 2: first image record. Most non-EXTH MOBIs put the
-    // cover at image index 0.
-    let images = mobi.image_records();
-    let first = images.first()?;
-    if first.content.len() < 4 {
-        return None;
-    }
-    let bytes = first.content.to_vec();
-    let name = synthesize_image_name(&bytes);
-    Some((name, bytes))
+    let bytes = records.read(index)?;
+    Some((synthesize_image_name(&bytes), bytes))
 }
 
-// =============================================================================
-// EXTH-based cover lookup
-// =============================================================================
-
-fn extract_via_exth(mobi: &Mobi) -> Option<(String, Vec<u8>)> {
+/// Record index the EXTH 201 cover hint points at, if there is one.
+fn exth_cover_index(metadata: &MobiMetadata) -> Option<usize> {
     // EXTH 201: stores a 4-byte big-endian offset relative to
     // `first_image_index`. Some publishers use it, some don't.
-    let record_values = mobi.metadata.exth.get_record(ExthRecord::CoverOffset)?;
-    let first_value = record_values.first()?;
-    if first_value.len() < 4 {
-        return None;
-    }
-    let offset = u32::from_be_bytes([
-        first_value[0],
-        first_value[1],
-        first_value[2],
-        first_value[3],
-    ]);
+    let value = metadata.exth.get_record(ExthRecord::CoverOffset)?.first()?;
+    let offset = u32::from_be_bytes(*value.first_chunk()?);
 
     // 0xFFFFFFFF is the conventional "no cover" sentinel some
     // publishers write instead of omitting the EXTH record entirely.
@@ -101,30 +88,48 @@ fn extract_via_exth(mobi: &Mobi) -> Option<(String, Vec<u8>)> {
         return None;
     }
 
-    let first_image_idx = mobi.metadata.mobi.first_image_index;
-    // Use checked_add so a malformed file with first_image_idx near
+    // Use checked_add so a malformed file with first_image_index near
     // u32::MAX can't wrap around and pick a wrong record.
-    let pdb_idx = first_image_idx.checked_add(offset)? as usize;
+    let index = metadata.mobi.first_image_index.checked_add(offset)?;
+    Some(index as usize)
+}
 
-    let raw = mobi.raw_records();
-    let records = raw.records();
-    let record = records.get(pdb_idx)?;
-    if record.content.len() < 4 {
-        return None;
+/// The PalmDB records of a file, read on demand. A record runs from its
+/// own offset to that of the next one, or to the end of the file. The
+/// offsets come from the file, so they may point anywhere.
+struct Records<R> {
+    reader: R,
+    offsets: Vec<u64>,
+    file_len: u64,
+}
+
+impl<R: Read + Seek> Records<R> {
+    /// Position the reader at a record and return the record's length.
+    fn seek_to(&mut self, index: usize) -> Option<u64> {
+        let start = *self.offsets.get(index)?;
+        let end = self.offsets.get(index + 1).copied();
+        let end = end.unwrap_or(self.file_len).min(self.file_len);
+        let len = end.checked_sub(start)?;
+        self.reader.seek(SeekFrom::Start(start)).ok()?;
+        Some(len)
     }
 
-    // Sanity: the EXTH offset is supposed to point at an image, but
-    // we've seen MOBIs in the wild where it points at a marker
-    // record (FLIS, FCIS, …). Reject those so the caller can fall
-    // back to the first image record.
-    let prefix = &record.content[..4];
-    if is_marker_record(prefix) {
-        return None;
+    /// True unless the record is missing, too short to be an image, or
+    /// starts with a known non-image marker.
+    fn is_image(&mut self, index: usize) -> bool {
+        let mut prefix = [0u8; 4];
+        self.seek_to(index).is_some_and(|len| len >= 4)
+            && self.reader.read_exact(&mut prefix).is_ok()
+            && !is_marker_record(&prefix)
     }
 
-    let bytes = record.content.to_vec();
-    let name = synthesize_image_name(&bytes);
-    Some((name, bytes))
+    fn read(&mut self, index: usize) -> Option<Vec<u8>> {
+        let len = self.seek_to(index)?;
+        if len > limits::MAX_ENTRY_SIZE {
+            return None;
+        }
+        limits::read_capped(self.reader.by_ref().take(len), len, len).ok()
+    }
 }
 
 /// Known non-image PalmDB record markers used by MOBI. Mirrors the
@@ -181,6 +186,7 @@ fn sniff_image_extension(bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     // ---- sniff_image_extension --------------------------------
 
@@ -263,12 +269,12 @@ mod tests {
     fn rejects_garbage_bytes() {
         // Random bytes are not a valid MOBI. The constructor returns
         // an error and we yield None.
-        assert!(try_extract_cover(b"this is not a mobi file at all").is_none());
+        assert!(try_extract_cover(Cursor::new(b"this is not a mobi file at all")).is_none());
     }
 
     #[test]
     fn rejects_empty_input() {
-        assert!(try_extract_cover(b"").is_none());
+        assert!(try_extract_cover(Cursor::new(b"")).is_none());
     }
 
     // End-to-end success tests live in `archive::tests` and operate

@@ -4,19 +4,26 @@
 use std::error::Error;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use unrar::Archive;
+
+use super::Offer;
 use crate::limits;
 use crate::settings::Settings;
 
-pub(super) fn rar_read_first_image<R: Read>(
+pub(super) fn rar_offer_images<R: Read>(
     mut reader: R,
     settings: &Settings,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
     // Opportunistic cleanup of orphaned temp files from previous runs
     // where Explorer may have crashed mid-extraction.
-    cleanup_stale_temp_files();
+    // Once per process is enough, and `%TEMP%` can hold thousands of files.
+    static CLEANUP: Once = Once::new();
+    CLEANUP.call_once(cleanup_stale_temp_files);
 
     let temp_path = make_temp_path("rar");
     // RAII: always delete the temp file when this function returns.
@@ -35,14 +42,11 @@ pub(super) fn rar_read_first_image<R: Read>(
         f.flush()?;
     }
 
-    use unrar::Archive;
-
-    // Pass 1: list entries, collect image names, apply user sort + cover pick.
-    let mut candidates: Vec<String> = Vec::new();
-    let mut entry_count: usize = 0;
-    for entry in Archive::new(&temp_path).open_for_listing()? {
-        entry_count += 1;
-        if entry_count > limits::MAX_ARCHIVE_ENTRIES {
+    // Pass 1: list entries, collect the images, each with its position
+    // in the archive.
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for (index, entry) in Archive::new(&temp_path).open_for_listing()?.enumerate() {
+        if index >= limits::MAX_ARCHIVE_ENTRIES {
             return Err(format!(
                 "archive has too many entries (> {} limit)",
                 limits::MAX_ARCHIVE_ENTRIES
@@ -58,28 +62,42 @@ pub(super) fn rar_read_first_image<R: Read>(
         }
         let name = e.filename.to_string_lossy().into_owned();
         if settings.accepts_image_ext(&name) {
-            candidates.push(name);
+            candidates.push((index, name));
         }
     }
-    let target = settings
-        .pick_first_image(candidates)
-        .ok_or("archive contains no image files")?;
 
-    // Pass 2: walk the archive again with read access, extract the target.
-    let mut archive = Archive::new(&temp_path).open_for_processing()?;
+    // Pass 2: open again with read access and extract, normally just the
+    // first candidate.
+    for (index, name) in settings.rank_images(candidates) {
+        if offer(&name, read_entry(&temp_path, index)).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Extract the entry at position `index` of the listing. Matching on
+/// position instead of on the name means a second entry with the same
+/// name can't stand in for the one that was picked.
+fn read_entry(path: &Path, index: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut archive = Archive::new(path).open_for_processing()?;
+    let mut position = 0;
     while let Some(header) = archive.read_header()? {
-        let name = header.entry().filename.to_string_lossy().into_owned();
-        // The size is checked again here because names need not be
-        // unique: an oversized entry skipped in pass 1 can share its
-        // name with the one that was picked, and unrar buffers whatever
-        // size the header declares.
-        if name == target && header.entry().unpacked_size <= limits::MAX_ENTRY_SIZE {
-            let (data, _next) = header.read()?;
-            return Ok((target, data));
+        // The listing leaves out the tail of a file that started in an
+        // earlier volume, so it has no position to count.
+        if !header.entry().is_split_before() {
+            if position == index {
+                // Checked again because unrar buffers whatever size the
+                // header declares.
+                if header.entry().unpacked_size > limits::MAX_ENTRY_SIZE {
+                    return Err("RAR entry too large".into());
+                }
+                return Ok(header.read()?.0);
+            }
+            position += 1;
         }
         archive = header.skip()?;
     }
-
     Err("RAR target not found on second pass".into())
 }
 
@@ -111,11 +129,11 @@ fn make_temp_path(ext: &str) -> PathBuf {
 
 /// Delete `arcthumb_*` temp files older than `TEMP_FILE_MAX_AGE_SECS`.
 ///
-/// Normally the `TempGuard` RAII in `rar_read_first_image` cleans up
+/// Normally the `TempGuard` RAII in `rar_offer_images` cleans up
 /// after itself. But if Explorer is killed (task manager, crash)
 /// mid-extraction, the temp file leaks. This function sweeps those
-/// up on the next RAR thumbnail request — best-effort, all errors
-/// are silently ignored.
+/// up on a process's first RAR thumbnail request — best-effort, all
+/// errors are silently ignored.
 fn cleanup_stale_temp_files() {
     let temp_dir = std::env::temp_dir();
     let now = SystemTime::now();
@@ -185,6 +203,11 @@ mod tests {
     /// Build an in-memory RAR4 archive containing a single file
     /// `name` with `data` stored uncompressed (METHOD=0x30).
     fn build_minimal_rar4(name: &str, data: &[u8]) -> Vec<u8> {
+        build_rar4(&[(name, data)])
+    }
+
+    /// Like `build_minimal_rar4`, for any number of files.
+    fn build_rar4(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
 
         // ---- Marker (7 bytes, identifies RAR4) ----
@@ -200,33 +223,35 @@ mod tests {
         out.extend_from_slice(&rar_crc16(&main).to_le_bytes());
         out.extend_from_slice(&main);
 
-        // ---- File header ----
-        let name_bytes = name.as_bytes();
-        let header_size = (32 + name_bytes.len()) as u16;
-        let pack_size = data.len() as u32;
-        let unp_size = pack_size; // stored: packed == unpacked
-        let file_crc = rar_crc32(data);
+        for (name, data) in entries {
+            // ---- File header ----
+            let name_bytes = name.as_bytes();
+            let header_size = (32 + name_bytes.len()) as u16;
+            let pack_size = data.len() as u32;
+            let unp_size = pack_size; // stored: packed == unpacked
+            let file_crc = rar_crc32(data);
 
-        let mut file_hdr = Vec::with_capacity(30 + name_bytes.len());
-        file_hdr.push(0x74); // HEAD_TYPE = file header
-        // HEAD_FLAGS = LHD_LONG_BLOCK (0x8000)
-        file_hdr.extend_from_slice(&0x8000u16.to_le_bytes());
-        file_hdr.extend_from_slice(&header_size.to_le_bytes());
-        file_hdr.extend_from_slice(&pack_size.to_le_bytes());
-        file_hdr.extend_from_slice(&unp_size.to_le_bytes());
-        file_hdr.push(0x02); // HOST_OS = Win32
-        file_hdr.extend_from_slice(&file_crc.to_le_bytes());
-        file_hdr.extend_from_slice(&0u32.to_le_bytes()); // FTIME
-        file_hdr.push(0x14); // UNP_VER = 20 (RAR 2.0)
-        file_hdr.push(0x30); // METHOD = 0x30 (stored)
-        file_hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        file_hdr.extend_from_slice(&0x20u32.to_le_bytes()); // ATTR (archive)
-        file_hdr.extend_from_slice(name_bytes);
-        out.extend_from_slice(&rar_crc16(&file_hdr).to_le_bytes());
-        out.extend_from_slice(&file_hdr);
+            let mut file_hdr = Vec::with_capacity(30 + name_bytes.len());
+            file_hdr.push(0x74); // HEAD_TYPE = file header
+            // HEAD_FLAGS = LHD_LONG_BLOCK (0x8000)
+            file_hdr.extend_from_slice(&0x8000u16.to_le_bytes());
+            file_hdr.extend_from_slice(&header_size.to_le_bytes());
+            file_hdr.extend_from_slice(&pack_size.to_le_bytes());
+            file_hdr.extend_from_slice(&unp_size.to_le_bytes());
+            file_hdr.push(0x02); // HOST_OS = Win32
+            file_hdr.extend_from_slice(&file_crc.to_le_bytes());
+            file_hdr.extend_from_slice(&0u32.to_le_bytes()); // FTIME
+            file_hdr.push(0x14); // UNP_VER = 20 (RAR 2.0)
+            file_hdr.push(0x30); // METHOD = 0x30 (stored)
+            file_hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            file_hdr.extend_from_slice(&0x20u32.to_le_bytes()); // ATTR (archive)
+            file_hdr.extend_from_slice(name_bytes);
+            out.extend_from_slice(&rar_crc16(&file_hdr).to_le_bytes());
+            out.extend_from_slice(&file_hdr);
 
-        // ---- File data (stored, no transformation) ----
-        out.extend_from_slice(data);
+            // ---- File data (stored, no transformation) ----
+            out.extend_from_slice(data);
+        }
 
         // ---- End of archive block ----
         let mut end = Vec::with_capacity(5);
@@ -259,6 +284,27 @@ mod tests {
         let img = crate::decode::decode_with_limits(&name, &bytes).expect("decode RAR entry");
         assert_eq!(img.width(), 2);
         assert_eq!(img.height(), 2);
+    }
+
+    #[test]
+    fn rar_falls_back_to_the_next_image_when_one_does_not_decode() {
+        use super::super::{decode_first_image, tests::reject_bad};
+        let rar = build_rar4(&[("2.png", b"good"), ("a.txt", b"text"), ("1.png", b"bad")]);
+        let e = decode_first_image(Cursor::new(rar), &Settings::default(), reject_bad)
+            .expect("RAR read");
+        assert_eq!(
+            (e.name.as_str(), e.image.as_slice()),
+            ("2.png", b"good".as_slice())
+        );
+    }
+
+    #[test]
+    fn rar_entries_sharing_a_name_are_told_apart() {
+        use super::super::{decode_first_image, tests::reject_bad};
+        let rar = build_rar4(&[("1.png", b"bad"), ("1.png", b"good")]);
+        let e = decode_first_image(Cursor::new(rar), &Settings::default(), reject_bad)
+            .expect("RAR read");
+        assert_eq!(e.image, b"good");
     }
 
     // ---------------------------------------------------------------

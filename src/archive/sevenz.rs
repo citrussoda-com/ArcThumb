@@ -8,15 +8,17 @@
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 
+use sevenz_rust2::{Archive, BlockDecoder, Password};
+
+use super::Offer;
 use crate::limits;
 use crate::settings::Settings;
 
-pub(super) fn sevenz_read_first_image<R: Read + Seek>(
+pub(super) fn sevenz_offer_images<R: Read + Seek>(
     mut reader: R,
     settings: &Settings,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
-    use sevenz_rust2::{Archive, BlockDecoder, Password};
-
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
     check_start_header(&mut reader, size)?;
@@ -25,8 +27,7 @@ pub(super) fn sevenz_read_first_image<R: Read + Seek>(
     // Encrypted archives are unsupported (README), so the password is
     // always empty. `Archive::read` seeks to the end itself to learn
     // the file size, so there is no size argument any more.
-    let password = Password::empty();
-    let archive = Archive::read(&mut reader, &password)?;
+    let archive = Archive::read(&mut reader, &Password::empty())?;
 
     let entry_count = archive.files.len();
     if entry_count > limits::MAX_ARCHIVE_ENTRIES {
@@ -53,11 +54,21 @@ pub(super) fn sevenz_read_first_image<R: Read + Seek>(
         })
         .map(|(i, f)| (i, f.name().to_string()))
         .collect();
-    let (target_index, target) = settings
-        .pick_first_image(candidates)
-        .ok_or("archive contains no (small enough) image files")?;
+    for (index, name) in settings.rank_images(candidates) {
+        if offer(&name, read_entry(&mut reader, &archive, index)).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
 
-    // Second phase: open only the block that holds the target. Entries
+/// Extract the entry at `target_index`.
+fn read_entry<R: Read + Seek>(
+    reader: &mut R,
+    archive: &Archive,
+    target_index: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    // Open only the block that holds the target. Entries
     // sharing a block come out of one decompression stream in order,
     // and sevenz-rust2 does not skip the ones the callback leaves
     // unread, so everything in front of the target has to be drained
@@ -79,9 +90,9 @@ pub(super) fn sevenz_read_first_image<R: Read + Seek>(
     BlockDecoder::new(
         DECODE_THREADS,
         block_index,
-        &archive,
-        &password,
-        &mut reader,
+        archive,
+        &Password::empty(),
+        reader,
     )
     .for_each_entries(&mut |entry, r| {
         let current = file_index;
@@ -104,8 +115,7 @@ pub(super) fn sevenz_read_first_image<R: Read + Seek>(
         Ok(true)
     })?;
 
-    let data = captured.ok_or("7z entry found in metadata but not in stream")?;
-    Ok((target, data))
+    captured.ok_or_else(|| "7z entry found in metadata but not in stream".into())
 }
 
 /// Reject a signature header whose "next header" lies outside the file
@@ -230,6 +240,19 @@ mod tests {
         let sz = build_solid_7z(&[("a.png", b"first"), ("a.png", b"second")]);
         let (_, bytes) = read_first_image(sz, &Settings::default()).expect("7z read_first_image");
         assert_eq!(bytes, b"first");
+    }
+
+    #[test]
+    fn sevenz_falls_back_to_the_next_image_when_one_does_not_decode() {
+        use super::super::{decode_first_image, tests::reject_bad};
+        // The next best image sits in front of the bad one, so the block
+        // has to be opened from its start again.
+        let sz = build_solid_7z(&[("2.png", b"good"), ("1.png", b"bad")]);
+        let e = decode_first_image(sz, &Settings::default(), reject_bad).expect("7z read");
+        assert_eq!(
+            (e.name.as_str(), e.image.as_slice()),
+            ("2.png", b"good".as_slice())
+        );
     }
 
     #[test]

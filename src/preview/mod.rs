@@ -304,15 +304,16 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
 
             // 2. Reuse the existing decoder pipeline.
             let reader = ComStreamReader::new(stream);
-            let (name, bytes) =
-                archive::read_first_image(reader, &settings::current()).map_err(|e| {
-                    alog!("Preview: archive read failed: {e}");
-                    windows::core::Error::from_hresult(E_FAIL)
-                })?;
-            let img = decode::decode_with_limits(&name, &bytes).map_err(|e| {
-                alog!("Preview: decode failed: {e}");
+            let first = archive::decode_first_image(
+                reader,
+                &settings::current(),
+                decode::decode_with_limits,
+            )
+            .map_err(|e| {
+                alog!("Preview: no image: {e}");
                 windows::core::Error::from_hresult(E_FAIL)
             })?;
+            let (name, img) = (first.name, first.image);
             alog!(
                 "Preview: decoded {}x{} from {}",
                 img.width(),
