@@ -1,8 +1,14 @@
-//! ArcThumb — Windows Shell Extension (IThumbnailProvider)
+//! ArcThumb — Windows Shell Extension that shows the first image of an
+//! archive or the cover of an ebook.
 //!
-//! Phase 1: working thumbnail provider that returns a solid-color dummy
-//! bitmap for .zip files. Archive reading and real image decoding come
-//! in Phase 2.
+//! The DLL hosts two COM classes: a thumbnail provider
+//! (`IThumbnailProvider`, in `com`) and a preview pane handler
+//! (`IPreviewHandler`, in `preview`). Both read the file through
+//! `archive`, decode the image with `decode` and scale it with `resize`.
+//!
+//! This file holds the DLL exports. The crate is also built as a normal
+//! library for `arcthumb-config`, the settings GUI, which uses the
+//! public modules.
 
 #![allow(non_snake_case)]
 
@@ -17,6 +23,7 @@ mod log;
 mod overlay;
 mod preview;
 pub mod registry;
+mod resize;
 pub mod settings;
 mod stream;
 

@@ -80,6 +80,10 @@ mobi = "0.8"
 image = { version = "0.25", default-features = false, features = [
     "jpeg", "png", "gif", "bmp", "tiff", "ico", "webp",
 ] }
+# SIMD resizer, over ten times faster than the one in `image` when a
+# full-size page is shrunk to a thumbnail, and it weights colours by
+# alpha. Pure Rust; picks the instruction set at run time.
+fast_image_resize = { version = "6", features = ["image"] }
 # Direct jpeg-decoder dep to access DCT-scale decoding (1/2, 1/4,
 # 1/8). The image crate's `JpegDecoder` wraps zune-jpeg as of 0.25
 # and no longer exposes `.scale()`, so we call the underlying

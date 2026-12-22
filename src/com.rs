@@ -8,9 +8,8 @@
 //!   gives us a stream over the target file) and `IThumbnailProvider`
 //!   (Explorer asks us for an HBITMAP of a given size).
 //!
-//! Phase 1 ignores the stream entirely and always returns a solid-color
-//! dummy bitmap. Phase 2 will actually parse the ZIP from the stream
-//! and decode the first image.
+//! The whole way from the stream to the bitmap is in
+//! `try_generate_thumbnail`.
 
 use std::cell::RefCell;
 use std::error::Error as StdError;
@@ -29,7 +28,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
 
-use crate::{alog, archive, bitmap, decode, limits, overlay, settings, stream::ComStreamReader};
+use crate::{
+    alog, archive, bitmap, decode, limits, overlay, resize, settings, stream::ComStreamReader,
+};
 
 /// End-to-end: stream → archive → first image bytes → decode → resize → HBITMAP.
 ///
@@ -62,11 +63,7 @@ fn try_generate_thumbnail(
     let img = first.image;
     alog!("  decoded: {}x{}", img.width(), img.height());
 
-    // Preserve aspect ratio, fit inside cx × cx. `Triangle` (bilinear)
-    // is a good default — fast and visually fine at thumbnail sizes.
-    let mut resized = img
-        .resize(cx, cx, image::imageops::FilterType::Triangle)
-        .to_rgba8();
+    let mut resized = resize::fit_square(&img, cx)?;
     alog!("  resized: {}x{}", resized.width(), resized.height());
 
     // Bake the identification overlay (border / format label) when the
@@ -162,8 +159,7 @@ impl IClassFactory_Impl for ArcThumbClassFactory_Impl {
 /// The COM object Explorer actually talks to for each thumbnail request.
 ///
 /// `stream` is populated by `IInitializeWithStream::Initialize`, then
-/// consumed (eventually) by `IThumbnailProvider::GetThumbnail`. Phase 1
-/// stores it but never reads from it.
+/// read by `IThumbnailProvider::GetThumbnail`.
 ///
 /// `Agile = false` keeps COM from handing this object directly to other
 /// apartments; see the `Send`/`Sync` impls below.
