@@ -45,7 +45,7 @@ pub struct UiModel {
 
 impl UiModel {
     pub fn load() -> Self {
-        let settings = Settings::load_from_registry_uncached();
+        let settings = Settings::load_from_registry();
         let scope = detect_scope();
         let ext_enabled: [bool; EXT_COUNT] = std::array::from_fn(|i| {
             registry::is_extension_registered(scope, registry::EXTENSIONS[i])

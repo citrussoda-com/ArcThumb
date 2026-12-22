@@ -1,8 +1,8 @@
 //! User-tweakable settings, read from `HKCU\Software\ArcThumb`.
 //!
 //! All keys are optional. Missing or malformed keys fall back to the
-//! built-in defaults. Settings are loaded once per Explorer process
-//! and cached — changes take effect after restarting Explorer.
+//! built-in defaults. The shell extension reads them again for every
+//! thumbnail and preview, so a change applies to the next one.
 //!
 //! ## Registry layout
 //!
@@ -36,7 +36,6 @@
 //! GUI (Phase 4f.2) exists.
 
 use std::cmp::Ordering;
-use std::sync::OnceLock;
 
 use winreg::RegKey;
 use winreg::enums::*;
@@ -307,10 +306,8 @@ impl Default for Settings {
 const SETTINGS_SUBKEY: &str = "Software\\ArcThumb";
 
 impl Settings {
-    /// Read settings from `HKCU\Software\ArcThumb` without touching the
-    /// process-wide cache. The config GUI uses this so each "Apply"
-    /// round sees fresh registry state.
-    pub fn load_from_registry_uncached() -> Self {
+    /// Read settings from `HKCU\Software\ArcThumb`.
+    pub fn load_from_registry() -> Self {
         Self::load_from_subkey(SETTINGS_SUBKEY)
     }
 
@@ -450,12 +447,15 @@ impl Settings {
     }
 }
 
-/// Process-wide cached settings. Loaded lazily on first use and
-/// held for the lifetime of the Explorer process. Restart Explorer
-/// to pick up registry edits.
-pub fn current() -> &'static Settings {
-    static CACHE: OnceLock<Settings> = OnceLock::new();
-    CACHE.get_or_init(Settings::load_from_registry_uncached)
+/// The settings to use for one thumbnail or preview request.
+///
+/// Not cached on purpose. Thumbnails are made in a `dllhost.exe`
+/// surrogate that outlives an Explorer restart by minutes, so a
+/// per-process cache would keep applying the old settings while
+/// "Regenerate thumbnails" rebuilds everything. The handful of
+/// registry reads is negligible next to decoding an image.
+pub fn current() -> Settings {
+    Settings::load_from_registry()
 }
 
 /// Allocation-free case-insensitive suffix check on ASCII bytes.
