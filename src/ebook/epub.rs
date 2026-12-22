@@ -83,6 +83,21 @@ pub fn try_extract_cover<R: Read + Seek>(
     Some((zip_path, bytes))
 }
 
+/// Is this ZIP an EPUB, whether or not it declares a cover? Either the
+/// `mimetype` entry says so or `container.xml` points at an OPF file.
+/// The OPF check matters because other formats (InDesign's IDML, for
+/// one) ship a `container.xml` too.
+pub fn is_epub<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
+    if read_entry_to_string(archive, "mimetype")
+        .is_some_and(|mimetype| mimetype.trim() == "application/epub+zip")
+    {
+        return true;
+    }
+    read_entry_to_string(archive, "META-INF/container.xml")
+        .and_then(|xml| parse_container_xml(&xml))
+        .is_some_and(|opf_path| opf_path.to_ascii_lowercase().ends_with(".opf"))
+}
+
 /// True if `bytes` starts like an XML/HTML document: optional UTF-8
 /// BOM and whitespace, then `<`. No raster image format starts that
 /// way.

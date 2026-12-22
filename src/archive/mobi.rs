@@ -1,18 +1,19 @@
 //! MOBI / AZW / AZW3 backend (PalmDB container with embedded images).
 
 use std::error::Error;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 
+use super::Offer;
 use crate::ebook;
 
-pub(super) fn mobi_read_first_image<R: Read + Seek>(
-    mut reader: R,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
-    reader.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    ebook::mobi::try_extract_cover(&bytes)
-        .ok_or_else(|| "MOBI has no extractable cover image".into())
+pub(super) fn mobi_offer_cover<R: Read + Seek>(
+    reader: R,
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
+    let (name, cover) =
+        ebook::mobi::try_extract_cover(reader).ok_or("MOBI has no extractable cover image")?;
+    let _ = offer(&name, Ok(cover)); // there is no second candidate
+    Ok(())
 }
 
 #[cfg(test)]
@@ -199,6 +200,43 @@ mod tests {
         let img = crate::decode::decode_with_limits(&name, &bytes).expect("decode MOBI cover");
         assert_eq!(img.width(), 2);
         assert_eq!(img.height(), 2);
+    }
+
+    #[test]
+    fn mobi_reads_only_the_headers_and_the_cover() {
+        use super::super::tests::CountingReader;
+
+        // Grow the text record in front of the cover to 4 MiB.
+        let png = make_tiny_png();
+        let mut mobi = build_minimal_mobi(&png);
+        let text_at = mobi.len() - png.len() - 1;
+        let bulk = 4 * 1024 * 1024;
+        mobi.splice(text_at..text_at, std::iter::repeat_n(0u8, bulk));
+        // Record 2 (the cover) now starts `bulk` bytes later.
+        let slot = 78 + 2 * 8;
+        let offset = u32::from_be_bytes(mobi[slot..slot + 4].try_into().unwrap()) + bulk as u32;
+        mobi[slot..slot + 4].copy_from_slice(&offset.to_be_bytes());
+
+        let (reader, stats) = CountingReader::new(Cursor::new(mobi));
+        let (name, bytes) = read_first_image(reader, &Settings::default()).expect("MOBI read");
+        assert_eq!((name.as_str(), bytes), ("cover.png", png));
+        assert!(
+            stats.bytes.get() < 100_000,
+            "read {} bytes",
+            stats.bytes.get()
+        );
+    }
+
+    #[test]
+    fn mobi_without_a_cover_hint_uses_the_first_image_record() {
+        let png = make_tiny_png();
+        let mut mobi = build_minimal_mobi(&png);
+        // Turn the EXTH cover offset into the "no cover" sentinel.
+        let value_at = mobi.len() - png.len() - 1 - 4;
+        mobi[value_at..value_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        let (_, bytes) =
+            read_first_image(Cursor::new(mobi), &Settings::default()).expect("MOBI read");
+        assert_eq!(bytes, png);
     }
 
     #[test]

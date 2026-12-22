@@ -48,14 +48,6 @@ fn try_generate_thumbnail(
     let file_ext = stream_file_ext(&stream);
 
     let reader = ComStreamReader::new(stream);
-    let extracted = archive::read_first_image_with_kind(reader, settings)?;
-    alog!(
-        "  picked: {} ({} bytes, ext={:?})",
-        extracted.name,
-        extracted.bytes.len(),
-        file_ext
-    );
-
     // Format-dispatching decoder with pre-decode size guards against
     // decompression bombs. `decode_for_thumbnail` additionally asks
     // the JPEG decoder to drop to a 1/2, 1/4 or 1/8 DCT scale when
@@ -63,7 +55,11 @@ fn try_generate_thumbnail(
     // multi-megapixel comic page is delivered at roughly twice the
     // target size instead of at full resolution, cutting the decode
     // cost by up to ~16×.
-    let img = decode::decode_for_thumbnail(&extracted.name, &extracted.bytes, cx)?;
+    let first = archive::decode_first_image(reader, settings, |name, bytes| {
+        alog!("  trying: {name} ({} bytes, ext={file_ext:?})", bytes.len());
+        decode::decode_for_thumbnail(name, bytes, cx)
+    })?;
+    let img = first.image;
     alog!("  decoded: {}x{}", img.width(), img.height());
 
     // Preserve aspect ratio, fit inside cx × cx. `Triangle` (bilinear)
@@ -76,7 +72,7 @@ fn try_generate_thumbnail(
     // Bake the identification overlay (border / format label) when the
     // user has opted in. A no-op by default, so existing installs keep
     // the bare cover image.
-    overlay::apply_overlay(&mut resized, extracted.kind, file_ext.as_deref(), settings);
+    overlay::apply_overlay(&mut resized, first.kind, file_ext.as_deref(), settings);
 
     let hbmp = bitmap::from_rgba(&resized)?;
     Ok(hbmp)

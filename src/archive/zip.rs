@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
-use super::ContentKind;
+use super::{ContentKind, Offer};
 use crate::settings::Settings;
 use crate::{ebook, limits};
 
@@ -45,10 +45,11 @@ fn try_extract_fb2_from_zip<R: Read + Seek>(
     ebook::fb2::try_extract_cover(&bytes)
 }
 
-pub(super) fn zip_read_first_image<R: Read + Seek>(
+pub(super) fn zip_offer_images<R: Read + Seek>(
     mut reader: R,
     settings: &Settings,
-) -> Result<(String, Vec<u8>, ContentKind), Box<dyn Error>> {
+    offer: Offer,
+) -> Result<ContentKind, Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
     // Buffered because parsing the central directory takes a couple of
     // tiny reads per entry, and each one is a COM call on the stream.
@@ -74,16 +75,27 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
     // through to the generic image scan so slightly malformed EPUBs
     // still produce a thumbnail. Non-EPUB ZIPs cost essentially
     // nothing here — `by_name` returns immediately when missing.
+    let mut declared_cover: Option<String> = None;
     if let Some((name, bytes)) = ebook::epub::try_extract_cover(&mut archive) {
-        return Ok((name, bytes, ContentKind::Epub));
+        if offer(&name, Ok(bytes)).is_break() {
+            return Ok(ContentKind::Epub);
+        }
+        declared_cover = Some(name);
     }
+
+    // An EPUB stays an EPUB when its cover has to come from the image
+    // scan below.
+    let is_epub = declared_cover.is_some() || ebook::epub::is_epub(&mut archive);
 
     // FB2.zip fast path: many FB2s are distributed wrapped in a ZIP
     // (the `.fb2.zip` convention). If we find an `.fb2` entry inside
     // the ZIP, route through the FB2 cover-extraction logic instead
     // of the generic image scan. Falls through on failure.
-    if let Some((name, bytes)) = try_extract_fb2_from_zip(&mut archive) {
-        return Ok((name, bytes, ContentKind::Fb2));
+    if !is_epub
+        && let Some((name, bytes)) = try_extract_fb2_from_zip(&mut archive)
+        && offer(&name, Ok(bytes)).is_break()
+    {
+        return Ok(ContentKind::Fb2);
     }
 
     // Collect the image candidates by name alone: the names are already
@@ -98,24 +110,38 @@ pub(super) fn zip_read_first_image<R: Read + Seek>(
     let candidates: Vec<(usize, String)> = (0..archive.len())
         .filter_map(|i| Some((i, entry_name(&archive, i)?)))
         .filter(|(_, name)| settings.accepts_image_ext(name))
+        // Already offered, and it could not be decoded.
+        .filter(|(_, name)| declared_cover.as_ref() != Some(name))
         .collect();
 
-    // Entries that can't be used (oversized, encrypted, unsupported
-    // compression) are skipped, not an error: the next best image may
-    // be fine.
-    let (index, name) = settings
-        .rank_images(candidates)
-        .into_iter()
-        .find(|&(i, _)| is_usable_entry(&mut archive, i))
-        .ok_or("archive contains no (small enough) image files")?;
+    for (index, name) in settings.rank_images(candidates) {
+        // Entries that can't be used (oversized, encrypted, unsupported
+        // compression) don't count as an attempt: the next best image
+        // may be fine.
+        if is_usable_entry(&mut archive, index)
+            && offer(&name, read_entry(&mut archive, index)).is_break()
+        {
+            break;
+        }
+    }
 
-    // The size filter above only saw the size the entry declares. The
-    // decompressor is not bound by it, so cap what we actually read.
+    Ok(if is_epub {
+        ContentKind::Epub
+    } else {
+        ContentKind::Zip
+    })
+}
+
+/// Extract the entry at `index`. The size it declares was checked by
+/// [`is_usable_entry`], but the decompressor is not bound by it, so cap
+/// what we actually read.
+fn read_entry<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    index: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let file = archive.by_index(index)?;
     let size = file.size();
-    let buf = limits::read_capped(file, size, limits::MAX_ENTRY_SIZE)?;
-
-    Ok((name, buf, ContentKind::Zip))
+    Ok(limits::read_capped(file, size, limits::MAX_ENTRY_SIZE)?)
 }
 
 #[cfg(test)]
@@ -391,15 +417,15 @@ mod tests {
 
     #[test]
     fn plain_zip_reports_zip_kind() {
-        use super::super::{ContentKind, read_first_image_with_kind};
+        use super::super::{ContentKind, decode_first_image, tests::reject_bad};
         let zip = build_zip(&[("page1.jpg", b"data")]);
-        let e = read_first_image_with_kind(zip, &Settings::default()).expect("plain ZIP read");
+        let e = decode_first_image(zip, &Settings::default(), reject_bad).expect("plain ZIP read");
         assert_eq!(e.kind, ContentKind::Zip);
     }
 
     #[test]
     fn epub_reports_epub_kind() {
-        use super::super::{ContentKind, read_first_image_with_kind};
+        use super::super::{ContentKind, decode_first_image, tests::reject_bad};
         let png = make_tiny_png();
         let opf = r#"<?xml version="1.0"?>
 <package version="3.0" xmlns="http://www.idpf.org/2007/opf">
@@ -414,17 +440,85 @@ mod tests {
             opf,
             &[("OEBPS/img/cover.png", &png)],
         );
-        let e = read_first_image_with_kind(epub, &Settings::default()).expect("EPUB read");
+        let e = decode_first_image(epub, &Settings::default(), reject_bad).expect("EPUB read");
         assert_eq!(e.kind, ContentKind::Epub);
     }
 
     #[test]
+    fn epub_without_a_declared_cover_reports_epub_kind() {
+        use super::super::{ContentKind, decode_first_image, tests::reject_bad};
+        let opf: &[u8] = b"<package><metadata/><manifest/></package>";
+        let container = standard_container_xml().as_bytes();
+        // Either marker is enough to recognise the book.
+        for marker in [
+            ("mimetype", b"application/epub+zip".as_slice()),
+            ("META-INF/container.xml", container),
+        ] {
+            let epub = build_zip(&[marker, ("OEBPS/content.opf", opf), ("img.png", b"page")]);
+            let e = decode_first_image(epub, &Settings::default(), reject_bad).expect("EPUB read");
+            assert_eq!((e.kind, e.name.as_str()), (ContentKind::Epub, "img.png"));
+        }
+    }
+
+    #[test]
+    fn zip_falls_back_to_the_next_image_when_one_does_not_decode() {
+        use super::super::{decode_first_image, tests::reject_bad};
+        let zip = build_zip(&[("1.png", b"bad"), ("2.png", b"good"), ("3.png", b"later")]);
+        let e = decode_first_image(zip, &Settings::default(), reject_bad).expect("zip read");
+        assert_eq!(
+            (e.name.as_str(), e.image.as_slice()),
+            ("2.png", b"good".as_slice())
+        );
+    }
+
+    #[test]
+    fn zip_gives_up_after_a_few_bad_images() {
+        use super::super::decode_first_image;
+        use crate::limits::MAX_DECODE_ATTEMPTS;
+        let names: Vec<String> = (0..20).map(|i| format!("{i}.png")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"bad"[..])).collect();
+        let mut calls = 0;
+        let result = decode_first_image(
+            build_zip(&entries),
+            &Settings::default(),
+            |_, _| -> Result<(), Box<dyn std::error::Error>> {
+                calls += 1;
+                Err("bad image".into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, MAX_DECODE_ATTEMPTS);
+    }
+
+    #[test]
+    fn epub_with_an_undecodable_cover_uses_another_image() {
+        use super::super::{ContentKind, decode_first_image, tests::reject_bad};
+        let opf: &[u8] = br#"<package><manifest>
+            <item id="c" href="cover.png" properties="cover-image"/>
+        </manifest></package>"#;
+        let epub = build_zip(&[
+            (
+                "META-INF/container.xml",
+                standard_container_xml().as_bytes(),
+            ),
+            ("OEBPS/content.opf", opf),
+            ("OEBPS/cover.png", b"bad"),
+            ("OEBPS/page.png", b"page"),
+        ]);
+        let e = decode_first_image(epub, &Settings::default(), reject_bad).expect("EPUB read");
+        assert_eq!(
+            (e.kind, e.name.as_str()),
+            (ContentKind::Epub, "OEBPS/page.png")
+        );
+    }
+
+    #[test]
     fn fb2_in_zip_reports_fb2_kind() {
-        use super::super::{ContentKind, read_first_image_with_kind};
+        use super::super::{ContentKind, decode_first_image, tests::reject_bad};
         let png = make_tiny_png();
         let fb2 = super::super::tests::build_fb2("c.png", &png);
         let zip = build_zip(&[("book.fb2", &fb2)]);
-        let e = read_first_image_with_kind(zip, &Settings::default()).expect("fb2.zip read");
+        let e = decode_first_image(zip, &Settings::default(), reject_bad).expect("fb2.zip read");
         assert_eq!(e.kind, ContentKind::Fb2);
     }
 

@@ -8,15 +8,20 @@
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 
+use super::Offer;
 use crate::ebook;
 
-pub(super) fn fb2_read_first_image<R: Read + Seek>(
+pub(super) fn fb2_offer_cover<R: Read + Seek>(
     mut reader: R,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
-    ebook::fb2::try_extract_cover(&bytes).ok_or_else(|| "FB2 has no embedded cover image".into())
+    let (name, cover) =
+        ebook::fb2::try_extract_cover(&bytes).ok_or("FB2 has no embedded cover image")?;
+    let _ = offer(&name, Ok(cover)); // there is no second candidate
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! Archive reading: dispatch by detected magic bytes to a format-specific
-//! backend, return the first image file as `(name, bytes)`.
+//! backend, find the first image file and decode it.
 //!
 //! Supported formats:
 //! - **ZIP** (`PK\x03\x04`) — via `zip` crate, direct Read+Seek
@@ -23,11 +23,12 @@ mod zip;
 
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 
-use crate::limits;
 #[cfg(test)]
 use crate::settings::SUPPORTED_IMAGE_EXTS;
 use crate::settings::Settings;
+use crate::{alog, limits};
 
 use detect::{Format, detect_format};
 
@@ -52,44 +53,82 @@ pub enum ContentKind {
     Mobi,
 }
 
-/// The first image found in an archive, plus what kind of archive it
-/// came from. Returned by [`read_first_image_with_kind`].
-pub struct Extracted {
+/// The best image in an archive that could be decoded.
+pub struct Decoded<T> {
     pub name: String,
-    pub bytes: Vec<u8>,
+    pub image: T,
     pub kind: ContentKind,
 }
 
-/// Open an archive stream, pick the first image, return `(name, bytes)`.
+/// How a backend hands over its candidates, best first: the entry name
+/// and its bytes, or the error that reading them gave. `Break` means
+/// no further candidate is wanted.
+type Offer<'a> = &'a mut dyn FnMut(&str, Result<Vec<u8>, Box<dyn Error>>) -> ControlFlow<()>;
+
+/// Open an archive stream, pick the first image and decode it.
 ///
-/// Thin wrapper over [`read_first_image_with_kind`] for callers (the
-/// preview handler, most tests) that don't need the archive kind.
+/// If the best candidate can't be read or decoded, the next best one is
+/// tried, up to [`limits::MAX_DECODE_ATTEMPTS`] images: one damaged page
+/// is no reason to leave the whole archive without a thumbnail. `decode`
+/// is a parameter because the thumbnail provider and the preview handler
+/// decode at different resolutions.
 ///
 /// The caller supplies the [`Settings`] snapshot that governs
 /// image-extension filtering and sort order. This keeps the
 /// archive module free of global state — the shell extension
-/// obtains settings via [`settings::current()`] and passes them in.
-pub fn read_first_image<R: Read + Seek>(
+/// obtains settings via [`crate::settings::current()`] and passes them in.
+///
+/// The [`ContentKind`] lets the thumbnail pipeline draw a format-aware
+/// identification overlay. Only the ZIP backend inspects contents to
+/// distinguish EPUB / FB2 / plain ZIP; every other format maps 1:1 from
+/// its magic.
+pub fn decode_first_image<R: Read + Seek, T>(
     reader: R,
     settings: &Settings,
-) -> Result<(String, Vec<u8>), Box<dyn Error>> {
-    let extracted = read_first_image_with_kind(reader, settings)?;
-    Ok((extracted.name, extracted.bytes))
+    mut decode: impl FnMut(&str, &[u8]) -> Result<T, Box<dyn Error>>,
+) -> Result<Decoded<T>, Box<dyn Error>> {
+    let mut found: Option<(String, T)> = None;
+    let mut last_error: Option<Box<dyn Error>> = None;
+    let mut attempts = 0;
+
+    let outcome = offer_images(reader, settings, &mut |name, bytes| {
+        attempts += 1;
+        match bytes.and_then(|bytes| decode(name, &bytes)) {
+            Ok(image) => {
+                found = Some((name.to_string(), image));
+                ControlFlow::Break(())
+            }
+            Err(e) => {
+                alog!("  skipping {name}: {e}");
+                last_error = Some(e);
+                if attempts < limits::MAX_DECODE_ATTEMPTS {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }
+        }
+    });
+
+    let kind = outcome?;
+    match found {
+        Some((name, image)) => Ok(Decoded { name, image, kind }),
+        None => {
+            Err(last_error
+                .unwrap_or_else(|| "archive contains no (small enough) image files".into()))
+        }
+    }
 }
 
-/// Like [`read_first_image`], but also reports the [`ContentKind`] so
-/// the thumbnail pipeline can draw a format-aware identification
-/// overlay. Only the ZIP backend inspects contents to distinguish
-/// EPUB / FB2 / plain ZIP; every other format maps 1:1 from its magic.
-pub fn read_first_image_with_kind<R: Read + Seek>(
+/// Detect the format and let its backend offer the images it finds.
+fn offer_images<R: Read + Seek>(
     mut reader: R,
     settings: &Settings,
-) -> Result<Extracted, Box<dyn Error>> {
+    offer: Offer,
+) -> Result<ContentKind, Box<dyn Error>> {
     // Detect format first so the size cap can be format-aware: ZIP and 7z
     // are random-access via their footer index, so file size is a poor
-    // proxy for memory cost. TAR/RAR/FB2/MOBI all need the whole stream
-    // either parsed sequentially or buffered, so they keep the tighter
-    // 2 GiB cap.
+    // proxy for memory cost. The other formats keep the tighter 2 GiB cap.
     reader.seek(SeekFrom::Start(0))?;
     let mut magic: Vec<u8> = Vec::with_capacity(512);
     reader.by_ref().take(512).read_to_end(&mut magic)?;
@@ -102,25 +141,17 @@ pub fn read_first_image_with_kind<R: Read + Seek>(
     }
     reader.seek(SeekFrom::Start(0))?;
 
-    let (name, bytes, kind) = match format {
-        Format::Zip => zip::zip_read_first_image(reader, settings)?,
-        Format::SevenZ => with_kind(
-            sevenz::sevenz_read_first_image(reader, settings)?,
-            ContentKind::SevenZ,
-        ),
-        Format::Rar => with_kind(
-            rar::rar_read_first_image(reader, settings)?,
-            ContentKind::Rar,
-        ),
-        Format::Tar => with_kind(
-            tar::tar_read_first_image(reader, settings)?,
-            ContentKind::Tar,
-        ),
-        Format::Fb2 => with_kind(fb2::fb2_read_first_image(reader)?, ContentKind::Fb2),
-        Format::Mobi => with_kind(mobi::mobi_read_first_image(reader)?, ContentKind::Mobi),
-        Format::Unknown => return Err("unrecognised archive format".into()),
-    };
-    Ok(Extracted { name, bytes, kind })
+    match format {
+        Format::Zip => zip::zip_offer_images(reader, settings, offer),
+        Format::SevenZ => {
+            sevenz::sevenz_offer_images(reader, settings, offer).map(|()| ContentKind::SevenZ)
+        }
+        Format::Rar => rar::rar_offer_images(reader, settings, offer).map(|()| ContentKind::Rar),
+        Format::Tar => tar::tar_offer_images(reader, settings, offer).map(|()| ContentKind::Tar),
+        Format::Fb2 => fb2::fb2_offer_cover(reader, offer).map(|()| ContentKind::Fb2),
+        Format::Mobi => mobi::mobi_offer_cover(reader, offer).map(|()| ContentKind::Mobi),
+        Format::Unknown => Err("unrecognised archive format".into()),
+    }
 }
 
 /// Size cap that applies to a given detected format. Random-access
@@ -136,10 +167,15 @@ fn max_archive_size_for(format: Format) -> u64 {
     }
 }
 
-/// Tack a fixed [`ContentKind`] onto a backend's `(name, bytes)` pair.
-/// Used for the formats whose magic maps unambiguously to one kind.
-fn with_kind(pair: (String, Vec<u8>), kind: ContentKind) -> (String, Vec<u8>, ContentKind) {
-    (pair.0, pair.1, kind)
+/// The first image an archive offers, undecoded. The backend tests use
+/// this to check which entry is picked and that its bytes are intact.
+#[cfg(test)]
+fn read_first_image<R: Read + Seek>(
+    reader: R,
+    settings: &Settings,
+) -> Result<(String, Vec<u8>), Box<dyn Error>> {
+    let first = decode_first_image(reader, settings, |_, bytes| Ok(bytes.to_vec()))?;
+    Ok((first.name, first.image))
 }
 
 #[cfg(test)]
@@ -337,6 +373,14 @@ mod tests {
     // ---------------------------------------------------------------
     // Shared test helpers (used by sub-module tests)
     // ---------------------------------------------------------------
+
+    /// A decoder stand-in that rejects entries whose content is `bad`.
+    pub(crate) fn reject_bad(_: &str, bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        if bytes == b"bad" {
+            return Err("bad image".into());
+        }
+        Ok(bytes.to_vec())
+    }
 
     /// What a [`CountingReader`] was asked to do.
     #[derive(Default)]
