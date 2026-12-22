@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, IUnknown, Interface, Result, w};
 
+use arcthumb::registry::{Scope, is_clsid_registered};
 use arcthumb::{CLSID_ARCTHUMB_PREVIEW, CLSID_ARCTHUMB_PROVIDER};
 
 /// Cover colour used in every fixture.
@@ -173,6 +174,15 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Run the real `arcthumb-config.exe`, as the installer does.
+fn arcthumb_config(args: &[&str]) {
+    let status = Command::new(env!("CARGO_BIN_EXE_arcthumb-config"))
+        .args(args)
+        .status()
+        .expect("spawn arcthumb-config");
+    assert!(status.success(), "{args:?} failed: {status}");
 }
 
 /// Ask the shell for a file's thumbnail, as Explorer does. With
@@ -391,4 +401,34 @@ fn preview_pane_shows_cover() {
     unsafe {
         let _ = DestroyWindow(parent);
     }
+}
+
+/// The commands the installer and uninstaller run, on the real registry
+/// and the real `%TEMP%`.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn uninstall_removes_registration_and_temp_files_but_keeps_settings() {
+    let pid = std::process::id();
+    let marker = format!("E2eMarker{pid}");
+    let (settings, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(r"Software\ArcThumb")
+        .expect("open settings key");
+    settings.set_value(&marker, &1u32).expect("write marker");
+
+    arcthumb_config(&["--install", "--scope", "user"]);
+    assert!(is_clsid_registered(Scope::PerUser), "not registered");
+
+    // Named like a spooled RAR that a killed process left behind.
+    let orphan = TempFile(std::env::temp_dir().join(format!("arcthumb_{pid}_0_0.rar")));
+    std::fs::write(&orphan.0, b"x").expect("write orphan");
+    let unrelated = TempFile::new("unrelated.rar", b"x");
+
+    arcthumb_config(&["--uninstall"]);
+
+    let kept: std::io::Result<u32> = settings.get_value(&marker);
+    let _ = settings.delete_value(&marker);
+    assert!(!is_clsid_registered(Scope::PerUser), "still registered");
+    assert!(!orphan.0.exists(), "the leftover temp file is still there");
+    assert!(unrelated.0.exists(), "an unrelated temp file was deleted");
+    assert!(kept.is_ok(), "the user's settings were deleted");
 }
