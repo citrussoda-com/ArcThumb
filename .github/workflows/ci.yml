@@ -1,4 +1,5 @@
-# CI: build, test, format and clippy on every push and PR.
+# CI: build, test, format and clippy on every push and PR that touches
+# more than docs.
 #
 # Runs only on windows-latest because ArcThumb is a Windows shell
 # extension and there is no point compiling it elsewhere.
@@ -14,11 +15,23 @@
 
 name: CI
 
+# Skipped when every changed file is listed under `paths-ignore`: docs,
+# README images and GitHub settings that no build or test reads. Leave
+# out LICENSE-* (the installer bundles them) and assets/icon.* and
+# assets/fonts (compiled in).
 on:
   push:
     branches: [main, develop]
+    paths-ignore: &docs
+      - "**.md"
+      - ".github/FUNDING.yml"
+      - ".github/dependabot.yml"
+      - "assets/explorer*.png"
+      - "assets/screenshot.png"
+      - "assets/thumbnail.*"
   pull_request:
     branches: [main, develop]
+    paths-ignore: *docs
 
 # Avoid spending CI minutes on stale pushes.
 concurrency:
