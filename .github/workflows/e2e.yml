@@ -1,14 +1,22 @@
 # E2E: register arcthumb.dll on a real Windows runner and have the
 # Windows shell call it, the way Explorer does.
 #
-# Runs on every PR, and by hand from the Actions tab. The repository is
-# public, so these minutes cost nothing.
+# Runs on every PR that touches more than docs, and by hand from the
+# Actions tab. The repository is public, so these minutes cost nothing.
 
 name: E2E
 
+# Keep `paths-ignore` the same as in ci.yml.
 on:
   pull_request:
     branches: [main, develop]
+    paths-ignore:
+      - "**.md"
+      - ".github/FUNDING.yml"
+      - ".github/dependabot.yml"
+      - "assets/explorer*.png"
+      - "assets/screenshot.png"
+      - "assets/thumbnail.*"
   workflow_dispatch:
 
 permissions:
