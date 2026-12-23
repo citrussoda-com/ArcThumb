@@ -43,7 +43,7 @@
 ; temp files, then removes files. User settings are kept.
 
 #define MyAppName       "ArcThumb"
-#define MyAppVersion    "0.12.0"
+#define MyAppVersion    "0.13.0"
 #define MyAppPublisher  "citrussoda-com"
 #define MyAppURL        "https://github.com/citrussoda-com/ArcThumb"
 #define MyAppExeName    "arcthumb-config.exe"
