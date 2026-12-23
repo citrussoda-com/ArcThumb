@@ -37,9 +37,14 @@ pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 /// spend a minute decoding a 1 GB TIFF.
 pub const MAX_ENTRY_SIZE: u64 = 500 * 1024 * 1024; // 500 MiB
 
-/// Maximum size of the 7z metadata header we let `sevenz-rust` load.
+/// How many images of one archive we try to read and decode before
+/// giving up. Bounds the cost of an archive full of damaged images.
+pub const MAX_DECODE_ATTEMPTS: usize = 3;
+
+/// Maximum size of the 7z metadata header we let `sevenz-rust2` load.
 /// The crate allocates the size declared in the 32-byte signature
-/// header without checking it, so a tiny file can ask for gigabytes.
+/// header after checking only that it fits in the file, so a sparse
+/// or padded file can still ask for gigabytes.
 /// A real header for 100k entries is a few MiB.
 pub const MAX_SEVENZ_HEADER_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
 
@@ -82,8 +87,9 @@ pub const MAX_IMAGE_DIMENSION: u32 = 32_768;
 pub const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024; // 512 MiB
 
 /// Orphaned temp files (left over from the RAR backend if Explorer
-/// was killed mid-extraction) older than this are deleted on the
-/// next RAR thumbnail request.
+/// was killed mid-extraction) older than this are deleted on a
+/// process's first RAR thumbnail request. Uninstalling deletes them
+/// whatever their age.
 pub const TEMP_FILE_MAX_AGE_SECS: u64 = 3600; // 1 hour
 
 /// Minimum thumbnail side we'll produce. Explorer will never ask for

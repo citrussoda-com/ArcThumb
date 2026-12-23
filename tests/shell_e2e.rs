@@ -1,0 +1,744 @@
+//! End-to-end tests through the real Windows shell.
+//!
+//! `com_integration.rs` loads `arcthumb.dll` and calls it directly. Here
+//! the DLL is registered with `regsvr32` and Windows finds, hosts and
+//! calls it by itself, so registration, threading model and
+//! cross-process marshalling are covered too.
+//!
+//! All tests are `#[ignore]`d because they **change the registration of
+//! the machine they run on** (an installed ArcThumb ends up
+//! unregistered). `.github/workflows/e2e.yml` runs them on a throwaway
+//! runner. To run them by hand:
+//!
+//! ```text
+//! cargo build --lib
+//! cargo test --test shell_e2e -- --ignored --test-threads=1 --skip installer
+//! ```
+//!
+//! The `installer` test needs `target\installer\ArcThumb-Setup.exe` (see
+//! the top of `installer/arcthumb.iss`), and it replaces, then removes, an
+//! installed ArcThumb. `.github/workflows/ci.yml` runs it.
+
+#![cfg(windows)]
+
+use std::ffi::c_void;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetPixel,
+    HBITMAP, HGDIOBJ, ReleaseDC,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
+};
+use windows::Win32::System::Ole::IOleWindow;
+use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
+use windows::Win32::UI::Shell::{
+    IPreviewHandler, IShellItemImageFactory, IThumbnailProvider, SHCreateItemFromParsingName,
+    SHCreateMemStream, SIIGBF_THUMBNAILONLY, WTS_ALPHATYPE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+    TranslateMessage, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::{BOOL, HSTRING, IUnknown, Interface, Result, w};
+use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+use arcthumb::registry::{self, Scope};
+use arcthumb::settings::{CoverMode, Settings};
+
+use arcthumb::{CLSID_ARCTHUMB_PREVIEW, CLSID_ARCTHUMB_PROVIDER};
+
+/// Cover colour used in every fixture.
+const COVER_RGB: [u8; 3] = [220, 30, 40];
+
+/// Colour of a page that is not the cover.
+const PAGE_RGB: [u8; 3] = [20, 60, 200];
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+/// Enters a COM apartment and leaves it on drop.
+struct Apartment;
+
+impl Apartment {
+    fn enter(model: COINIT) -> Self {
+        unsafe { CoInitializeEx(None, model) }
+            .ok()
+            .expect("CoInitializeEx");
+        Self
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn dll_path() -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let dll = target.join("debug").join("arcthumb.dll");
+    assert!(
+        dll.exists(),
+        "{} not found; run `cargo build --lib` first",
+        dll.display()
+    );
+    dll
+}
+
+fn regsvr32(args: &[&str]) -> bool {
+    Command::new("regsvr32")
+        .arg("/s")
+        .args(args)
+        .arg(dll_path())
+        .status()
+        .expect("spawn regsvr32")
+        .success()
+}
+
+/// Keeps `arcthumb.dll` registered until dropped.
+struct Registered;
+
+impl Registered {
+    fn new() -> Self {
+        assert!(regsvr32(&[]), "regsvr32 failed");
+        Self
+    }
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        if !regsvr32(&["/u"]) {
+            eprintln!("regsvr32 /u failed; arcthumb.dll is still registered");
+        }
+    }
+}
+
+/// Puts the user's settings back when dropped.
+struct RestoreSettings(Settings);
+
+impl Drop for RestoreSettings {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.save_to_registry() {
+            eprintln!("could not restore the ArcThumb settings: {e}");
+        }
+    }
+}
+
+fn cover_png() -> Vec<u8> {
+    png_of(COVER_RGB)
+}
+
+fn png_of([r, g, b]: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(300, 300, image::Rgba([r, g, b, 255]));
+    let mut out = Vec::new();
+    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode PNG");
+    out
+}
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let opts = zip::write::SimpleFileOptions::default();
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        w.start_file(*name, opts).expect("start_file");
+        w.write_all(bytes).expect("write entry");
+    }
+    w.finish().expect("finish zip").into_inner()
+}
+
+fn make_cbz() -> Vec<u8> {
+    zip_of(&[("01.png", &cover_png())])
+}
+
+/// A RAR4 archive with one uncompressed image. No crate can write RAR,
+/// so the blocks are put together by hand.
+fn make_cbr() -> Vec<u8> {
+    const NAME: &[u8] = b"01.png";
+    let png = cover_png();
+    let size = (png.len() as u32).to_le_bytes();
+
+    let mut file = vec![0x74]; // file header
+    file.extend(0x8000u16.to_le_bytes()); // flags: data follows
+    file.extend((32 + NAME.len() as u16).to_le_bytes()); // header size
+    file.extend(size); // packed
+    file.extend(size); // unpacked
+    file.push(2); // made on Windows
+    file.extend(crc32fast::hash(&png).to_le_bytes());
+    file.extend([0; 4]); // modification time
+    file.extend([20, 0x30]); // needs RAR 2.0; stored
+    file.extend((NAME.len() as u16).to_le_bytes());
+    file.extend(0x20u32.to_le_bytes()); // attributes: archive
+    file.extend(NAME);
+
+    let main = [0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0];
+    let end = [0x7B, 0, 0, 7, 0];
+    // Every header starts with the low half of its CRC-32.
+    let block = |header: &[u8]| {
+        let crc = crc32fast::hash(header) as u16;
+        [&crc.to_le_bytes(), header].concat()
+    };
+    [
+        b"Rar!\x1A\x07\x00".to_vec(),
+        block(&main),
+        block(&file),
+        png,
+        block(&end),
+    ]
+    .concat()
+}
+
+fn make_epub() -> Vec<u8> {
+    let container = br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#;
+    let opf = br#"<?xml version="1.0"?>
+<package version="3.0" xmlns="http://www.idpf.org/2007/opf">
+  <manifest>
+    <item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/>
+  </manifest>
+</package>"#;
+    zip_of(&[
+        ("mimetype", b"application/epub+zip"),
+        ("META-INF/container.xml", container),
+        ("OEBPS/content.opf", opf),
+        ("OEBPS/cover.png", &cover_png()),
+    ])
+}
+
+/// A file in the temp directory, deleted on drop. The name is unique per
+/// run so the shell's thumbnail cache can't answer for us.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!("arcthumb-e2e-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).expect("write fixture");
+        Self(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Run the real `arcthumb-config.exe`, as the installer does.
+fn arcthumb_config(args: &[&str]) {
+    run(Path::new(env!("CARGO_BIN_EXE_arcthumb-config")), args);
+}
+
+/// Run a program to its end and expect it to succeed.
+fn run(exe: &Path, args: &[&str]) {
+    let status = Command::new(exe)
+        .args(args)
+        .status()
+        .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+    assert!(
+        status.success(),
+        "{} {args:?} failed: {status}",
+        exe.display()
+    );
+}
+
+/// Ask the shell for a file's thumbnail, as Explorer does. With
+/// `SIIGBF_THUMBNAILONLY` it fails instead of falling back to an icon.
+fn shell_thumbnail(path: &Path) -> Result<HBITMAP> {
+    let name = HSTRING::from(path.as_os_str());
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&name, None)?;
+        factory.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_THUMBNAILONLY)
+    }
+}
+
+/// Assert that the centre of `hbmp` has the cover colour, then free it.
+fn assert_shows_cover(hbmp: HBITMAP, what: &str) {
+    let rgb = centre_of(hbmp, what);
+    assert!(is_cover(rgb), "{what}: centre pixel is {rgb:?}");
+}
+
+/// Read the colour at the centre of `hbmp`, then free it.
+fn centre_of(hbmp: HBITMAP, what: &str) -> [u8; 3] {
+    const SIDE: usize = 256;
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; SIDE * SIDE * 4];
+    let (width, height) = unsafe {
+        let dc = GetDC(None);
+        // First call: only read the dimensions.
+        GetDIBits(dc, hbmp, 0, 0, None, &mut info, DIB_RGB_COLORS);
+        let (width, height) = (
+            info.bmiHeader.biWidth as usize,
+            info.bmiHeader.biHeight.unsigned_abs() as usize,
+        );
+        assert!(
+            (1..=SIDE).contains(&width) && (1..=SIDE).contains(&height),
+            "{what}: unexpected size {width}x{height}"
+        );
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB.0;
+        let lines = GetDIBits(
+            dc,
+            hbmp,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr() as *mut c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        assert_eq!(lines as usize, height, "{what}: GetDIBits failed");
+        (width, height)
+    };
+    let at = (height / 2 * width + width / 2) * 4;
+    [pixels[at + 2], pixels[at + 1], pixels[at]]
+}
+
+fn is_cover(rgb: [u8; 3]) -> bool {
+    is_close(rgb, COVER_RGB)
+}
+
+fn is_close(rgb: [u8; 3], expected: [u8; 3]) -> bool {
+    rgb.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 8)
+}
+
+/// Create the registered thumbnail provider in this process and run it
+/// on `bytes`.
+fn provider_thumbnail(bytes: &[u8]) -> HBITMAP {
+    let provider: IThumbnailProvider =
+        unsafe { CoCreateInstance(&CLSID_ARCTHUMB_PROVIDER, None, CLSCTX_INPROC_SERVER) }
+            .expect("CoCreateInstance");
+    let init: IInitializeWithStream = provider.cast().expect("IInitializeWithStream");
+    let stream: IStream = unsafe { SHCreateMemStream(Some(bytes)) }.expect("stream");
+
+    let mut hbmp = HBITMAP::default();
+    let mut alpha = WTS_ALPHATYPE(0);
+    unsafe {
+        init.Initialize(&stream, 0).expect("Initialize");
+        provider
+            .GetThumbnail(256, &mut hbmp, &mut alpha)
+            .expect("GetThumbnail");
+    }
+    hbmp
+}
+
+/// Dispatch this thread's window messages for `duration`.
+fn pump_messages(duration: Duration) {
+    let end = Instant::now() + duration;
+    while Instant::now() < end {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn pixel_at(hwnd: HWND, x: i32, y: i32) -> [u8; 3] {
+    let colour = unsafe {
+        let dc = GetDC(Some(hwnd));
+        let colour = GetPixel(dc, x, y);
+        ReleaseDC(Some(hwnd), dc);
+        colour.0
+    };
+    // COLORREF is 0x00BBGGRR.
+    [colour as u8, (colour >> 8) as u8, (colour >> 16) as u8]
+}
+
+// =============================================================================
+// Installer helpers
+// =============================================================================
+
+/// Install silently, for all users or for the current one. Returns the
+/// folder the registration points at.
+fn run_setup(scope: Scope) -> PathBuf {
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/installer/ArcThumb-Setup.exe");
+    let mode = match scope {
+        Scope::PerMachine => "/ALLUSERS",
+        Scope::PerUser => "/CURRENTUSER",
+    };
+    run(
+        &setup,
+        &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", mode],
+    );
+
+    // Setup exits with 0 even when registering failed.
+    let dll = registry::read_registered_dll_path(&[scope])
+        .unwrap_or_else(|| panic!("setup {mode} did not register the DLL"));
+    assert!(dll.is_file(), "{} is not there", dll.display());
+    dll.parent().expect("install folder").to_path_buf()
+}
+
+/// The version shown under Settings > Apps.
+fn installed_version(scope: Scope) -> String {
+    let hive = match scope {
+        Scope::PerMachine => HKEY_LOCAL_MACHINE,
+        Scope::PerUser => HKEY_CURRENT_USER,
+    };
+    // AppId from installer/arcthumb.iss.
+    RegKey::predef(hive)
+        .open_subkey(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{DFE16BE0-6554-4F21-BB11-51601FD3FEC8}_is1",
+        )
+        .and_then(|key| key.get_value("DisplayVersion"))
+        .expect("read DisplayVersion")
+}
+
+fn run_uninstaller(dir: &Path) {
+    run(
+        &dir.join("unins000.exe"),
+        &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+    );
+    // It hands over to a copy of itself, so the folder goes away late.
+    assert!(
+        wait_until(|| !dir.exists()),
+        "{} is still there after uninstalling",
+        dir.display()
+    );
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    true
+}
+
+/// Kills the process on drop.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start the settings GUI and wait for its window.
+fn assert_gui_opens(exe: &Path) {
+    let mut gui = Running(Command::new(exe).spawn().expect("spawn arcthumb-config"));
+    let opened = wait_until(|| {
+        if let Some(status) = gui.0.try_wait().expect("try_wait") {
+            panic!("arcthumb-config exited at start: {status}");
+        }
+        windows_of(gui.0.id())
+            .iter()
+            // "#32770" is a message box, which is how it reports that the
+            // GUI could not start.
+            .any(|(class, title)| class != "#32770" && title.starts_with("ArcThumb"))
+    });
+    assert!(
+        opened,
+        "no settings window; found {:?}",
+        windows_of(gui.0.id())
+    );
+}
+
+/// Class and title of every visible top-level window of a process.
+fn windows_of(pid: u32) -> Vec<(String, String)> {
+    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
+        let (pid, windows) = unsafe { &mut *(found.0 as *mut (u32, Vec<(String, String)>)) };
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if owner == *pid && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let (mut class, mut title) = ([0; 256], [0; 256]);
+            let class_len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+            let title_len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+            windows.push((
+                String::from_utf16_lossy(&class[..class_len]),
+                String::from_utf16_lossy(&title[..title_len]),
+            ));
+        }
+        true.into()
+    }
+    let mut found = (pid, Vec::new());
+    unsafe { EnumWindows(Some(collect), LPARAM(&raw mut found as isize)) }.expect("EnumWindows");
+    found.1
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+/// The release build, packed and installed the way users get it.
+#[test]
+#[ignore = "installs and uninstalls ArcThumb"]
+fn installer_installs_upgrades_and_uninstalls() {
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+
+    for scope in [Scope::PerUser, Scope::PerMachine] {
+        let dir = run_setup(scope);
+        let config = dir.join("arcthumb-config.exe");
+        assert_eq!(installed_version(scope), env!("CARGO_PKG_VERSION"));
+        for other in Scope::ALL.iter().filter(|&&s| s != scope) {
+            assert!(
+                !registry::is_clsid_registered(*other),
+                "{scope:?} setup also registered {other:?}"
+            );
+        }
+        assert_gui_opens(&config);
+
+        // Upgrading keeps what the user switched off.
+        let scope_arg = match scope {
+            Scope::PerUser => "user",
+            Scope::PerMachine => "machine",
+        };
+        run(&config, &["--apply-shell", scope_arg, "-.cbz"]);
+        run_setup(scope);
+        assert!(
+            !registry::is_extension_registered(scope, ".cbz"),
+            "{scope:?}: the upgrade switched .cbz back on"
+        );
+        assert!(registry::is_extension_registered(scope, ".epub"));
+
+        // An elevated process ignores a per-user COM registration, so
+        // only the per-machine one can be tried here.
+        if scope == Scope::PerMachine {
+            let file = TempFile::new("installed.epub", &make_epub());
+            let hbmp = shell_thumbnail(&file.0).expect("thumbnail from the installed DLL");
+            assert_shows_cover(hbmp, "installed");
+            // The host process lets go of the DLL when it has been idle.
+            let dll = dir.join("arcthumb.dll");
+            assert!(
+                wait_until(|| std::fs::File::options().write(true).open(&dll).is_ok()),
+                "arcthumb.dll stays in use"
+            );
+        }
+
+        run_uninstaller(&dir);
+        assert!(
+            !registry::is_clsid_registered(scope),
+            "{scope:?}: CLSID left"
+        );
+        for ext in registry::EXTENSIONS {
+            assert!(
+                !registry::is_extension_registered(scope, ext),
+                "{scope:?}: {ext} left"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn shell_shows_thumbnails() {
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+
+    // Control: without ArcThumb, Windows has no thumbnail for a CBZ.
+    // Otherwise the checks below would prove nothing. A separate file,
+    // because the shell remembers failed extractions.
+    let control = TempFile::new("control.cbz", &make_cbz());
+    assert!(
+        shell_thumbnail(&control.0).is_err(),
+        "got a CBZ thumbnail before registering ArcThumb"
+    );
+
+    let _registered = Registered::new();
+    for (name, bytes) in [
+        ("book.cbz", make_cbz()),
+        ("book.cbr", make_cbr()),
+        ("book.epub", make_epub()),
+    ] {
+        let file = TempFile::new(name, &bytes);
+        let hbmp = shell_thumbnail(&file.0).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_shows_cover(hbmp, name);
+    }
+}
+
+/// The provider is registered as apartment-threaded. When a
+/// multithreaded host creates it, COM must place it in an STA and
+/// marshal the calls.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn thumbnail_provider_works_from_mta() {
+    let _registered = Registered::new();
+    let _com = Apartment::enter(COINIT_MULTITHREADED);
+    assert_shows_cover(provider_thumbnail(&make_cbz()), "MTA");
+}
+
+/// The shell keeps the process that hosts the provider alive between
+/// files. A setting changed in the GUI has to reach it anyway.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn changed_settings_apply_to_the_next_thumbnail() {
+    let _registered = Registered::new();
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+    let before = Settings::load_from_registry();
+    let _restore = RestoreSettings(before);
+    let book = zip_of(&[("01.png", &png_of(PAGE_RGB)), ("cover.png", &cover_png())]);
+
+    for (cover_mode, expected) in [
+        (CoverMode::Prefer, COVER_RGB),
+        (CoverMode::Ignore, PAGE_RGB),
+    ] {
+        Settings {
+            cover_mode,
+            ..Settings::default()
+        }
+        .save_to_registry()
+        .expect("save settings");
+        let rgb = centre_of(provider_thumbnail(&book), "settings");
+        assert!(
+            is_close(rgb, expected),
+            "{cover_mode:?}: centre pixel is {rgb:?}"
+        );
+    }
+}
+
+/// Drive the preview handler the way Explorer's preview pane does: COM
+/// starts it in the `prevhost.exe` surrogate and it draws into a window
+/// that belongs to us.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn preview_pane_shows_cover() {
+    check_preview_pane(&make_cbz());
+}
+
+/// RAR is the one format that goes through a temp file, and
+/// `prevhost.exe` has fewer rights than Explorer.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn preview_pane_shows_cover_of_rar() {
+    check_preview_pane(&make_cbr());
+}
+
+fn check_preview_pane(bytes: &[u8]) {
+    const SIDE: i32 = 400;
+    let _registered = Registered::new();
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+
+    let handler: IUnknown =
+        unsafe { CoCreateInstance(&CLSID_ARCTHUMB_PREVIEW, None, CLSCTX_LOCAL_SERVER) }
+            .expect("CoCreateInstance in prevhost.exe");
+    let preview: IPreviewHandler = handler.cast().expect("IPreviewHandler");
+    let init: IInitializeWithStream = handler.cast().expect("IInitializeWithStream");
+    let ole: IOleWindow = handler.cast().expect("IOleWindow");
+
+    let parent = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            w!("STATIC"),
+            w!("ArcThumb E2E"),
+            // Without WS_CLIPCHILDREN our own painting would cover the
+            // preview.
+            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            0,
+            0,
+            SIDE,
+            SIDE,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("CreateWindowExW");
+    pump_messages(Duration::from_millis(100));
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: SIDE,
+        bottom: SIDE,
+    };
+    let stream: IStream = unsafe { SHCreateMemStream(Some(bytes)) }.expect("stream");
+
+    let child = unsafe {
+        init.Initialize(&stream, 0).expect("Initialize");
+        preview.SetWindow(parent, &rect).expect("SetWindow");
+        preview.DoPreview().expect("DoPreview");
+        ole.GetWindow().expect("GetWindow")
+    };
+
+    let mut owner = 0u32;
+    unsafe { GetWindowThreadProcessId(child, Some(&mut owner)) };
+    assert_ne!(owner, 0, "preview window does not exist");
+    assert_ne!(
+        owner,
+        std::process::id(),
+        "the preview handler ran in-process, not in prevhost.exe"
+    );
+
+    // Painting happens in the other process, so give it time.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let rgb = loop {
+        pump_messages(Duration::from_millis(100));
+        let rgb = pixel_at(child, SIDE / 2, SIDE / 2);
+        if is_cover(rgb) || Instant::now() > deadline {
+            break rgb;
+        }
+    };
+    assert!(is_cover(rgb), "centre pixel of the preview is {rgb:?}");
+
+    unsafe { preview.Unload().expect("Unload") };
+    assert!(
+        !unsafe { IsWindow(Some(child)) }.as_bool(),
+        "Unload left the preview window behind"
+    );
+    unsafe {
+        let _ = DestroyWindow(parent);
+    }
+}
+
+/// The commands the installer and uninstaller run, on the real registry
+/// and the real `%TEMP%`.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn uninstall_removes_registration_and_temp_files_but_keeps_settings() {
+    let pid = std::process::id();
+    let marker = format!("E2eMarker{pid}");
+    let (settings, _) = RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(r"Software\ArcThumb")
+        .expect("open settings key");
+    settings.set_value(&marker, &1u32).expect("write marker");
+
+    arcthumb_config(&["--install", "--scope", "user"]);
+    assert!(
+        registry::is_clsid_registered(Scope::PerUser),
+        "not registered"
+    );
+
+    // Named like a spooled RAR that a killed process left behind.
+    let orphan = TempFile(std::env::temp_dir().join(format!("arcthumb_{pid}_0_0.rar")));
+    std::fs::write(&orphan.0, b"x").expect("write orphan");
+    let unrelated = TempFile::new("unrelated.rar", b"x");
+
+    arcthumb_config(&["--uninstall"]);
+
+    let kept: std::io::Result<u32> = settings.get_value(&marker);
+    let _ = settings.delete_value(&marker);
+    assert!(
+        !registry::is_clsid_registered(Scope::PerUser),
+        "still registered"
+    );
+    assert!(!orphan.0.exists(), "the leftover temp file is still there");
+    assert!(unrelated.0.exists(), "an unrelated temp file was deleted");
+    assert!(kept.is_ok(), "the user's settings were deleted");
+}

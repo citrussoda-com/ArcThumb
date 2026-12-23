@@ -6,11 +6,11 @@
 [![Version](https://img.shields.io/github/v/release/citrussoda-com/ArcThumb?label=version&color=green)](https://github.com/citrussoda-com/ArcThumb/releases)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#)
 
-A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for comic book archives (ZIP, CBZ, RAR, CBR, 7Z, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
+A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for archive files (ZIP, RAR, 7Z, CBZ, CBR, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
 
 ArcThumb is inspired by [CBXShell](https://github.com/T800G/CBXShell) and [DarkThumbs](https://github.com/fire-eggs/DarkThumbs), rewritten in Rust with WebP support and Windows 10/11 as the baseline.
 
-![Explorer showing ArcThumb-generated thumbnails for comic archives and EPUB files](assets/explorer.png)
+![Explorer showing ArcThumb-generated thumbnails for archives and EPUB files](assets/explorer.png)
 
 ## Support
 
@@ -55,7 +55,11 @@ JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust 
 
 Download `ArcThumb-Setup.exe` from [Releases](https://github.com/citrussoda-com/ArcThumb/releases) and run it. By default the installer is per-user, so Windows will not prompt for admin rights. Right-click the installer and choose **Run as administrator** (or accept the UAC dialog) to install machine-wide instead — required when Explorer runs at high integrity, such as Windows Sandbox or some enterprise lockdowns. New files get thumbnails immediately. The preview pane is enabled by default; press `Alt+P` in Explorer to open it.
 
-To uninstall, use **Settings → Apps → Installed apps**, find `ArcThumb`, and remove it. Both files and registry entries are cleaned up.
+To uninstall, use **Settings → Apps → Installed apps**, find `ArcThumb`, and remove it. The program files, the shell extension's registry entries, and any temporary files left by an interrupted RAR thumbnail are removed. Your settings stay in `HKCU\Software\ArcThumb`, so reinstalling picks them up again. To remove them as well, run this in PowerShell after uninstalling:
+
+```powershell
+Remove-Item -Path 'HKCU:\Software\ArcThumb' -Recurse
+```
 
 ## Configuration
 
@@ -65,13 +69,13 @@ Open **ArcThumb Configuration** from the Start menu.
 
 - **Enabled extensions** turns ArcThumb on or off per file extension, for both the thumbnail and the preview pane. If another program's handler was registered for an extension, ArcThumb puts it back when you turn that extension off or uninstall.
 - **Image formats used for thumbnails** chooses which image formats (JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, JPEG XL) are eligible when picking a thumbnail from inside an archive. Disabling a format causes ArcThumb to skip files with that extension. This setting does not affect ebooks (EPUB, FB2, MOBI), which use their own metadata to locate the cover.
-- **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for comics.
+- **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for numbered images.
 - **Cover image** controls how ArcThumb treats files named `cover.*`, `folder.*`, `thumb.*`, `thumbnail.*`, or `front.*` (matched without regard to case). *Use cover if present, else first page* is the default: it picks one of those names when the archive has one and otherwise falls back to sort order. *Cover only* uses one of those names and shows no thumbnail at all when none exists, so an unrelated ZIP that happens to contain a stray image keeps the plain archive icon instead of borrowing it as a cover. *Always use first page* ignores the names and takes the first image by sort order.
 - **Enable preview pane** is a single switch that registers or unregisters the `IPreviewHandler` for every enabled extension at once.
 - **Mark archives with a coloured border** draws a frame around the thumbnail, coloured by format family (one colour for compressed archives, another for ebooks). It makes an archive cover easy to tell apart from a plain image.
 - **Mark archives with a format label** bakes a small `CBZ` / `EPUB` / … tag into the bottom-right corner. The label uses the file's extension when ArcThumb can read it and otherwise falls back to the detected format, so a `.cbz` reads "CBZ" but a renamed archive still gets a sensible tag. The label is dropped on very small icons where it would be unreadable; the border stays.
 - **Show the overlay on these file types** picks which extensions get the border and label. Every extension is ticked by default. Untick one to leave its thumbnails bare, for example `.mobi` and `.azw` when another app already puts its own badge on them. The list only narrows the two options above and is greyed out while both are off.
-- **Language** is Automatic, English or Japanese. Automatic follows the Windows display language. Picking one stores it in `HKCU\Software\ArcThumb\Language`, and the change shows up the next time the window is opened.
+- **Language** lists Automatic plus every language ArcThumb ships with (English and Japanese so far; see [Translating](#translating) to add one). Automatic follows the Windows display language. Picking one stores its tag (for example `ja`) in `HKCU\Software\ArcThumb\Language`, and the change shows up the next time the window is opened.
 
 Both overlay options are off by default. The plain cover thumbnails shown at the top of this page are what you get out of the box; turning the overlay on changes how every archive thumbnail looks:
 
@@ -188,6 +192,34 @@ To disable the update check entirely:
 Set-ItemProperty -Path 'HKCU:\Software\ArcThumb' -Name 'UpdateCheckEnabled' -Value 0 -Type DWord
 ```
 
+### Translating
+
+The config GUI's strings are plain English `@tr("...")` literals in `ui/main.slint`. Translations are gettext `.po` files under `lang/`, compiled into `arcthumb-config.exe` at build time by `build.rs`, so a translation needs no code and no extra tools to build. Slint's own gettext backend does not work on Windows, which is why the catalogs are bundled instead of loaded at runtime.
+
+```
+lang/
+  arcthumb.pot                 template with every string
+  ja/LC_MESSAGES/arcthumb.po   Japanese
+```
+
+To add a language:
+
+1. Copy `lang/arcthumb.pot` to `lang/<tag>/LC_MESSAGES/arcthumb.po`, where `<tag>` is the language part of a BCP 47 tag (`fr`, `de`, `zh`). Fill in the header's `Language:` line and the `msgstr` entries. Any editor works; [Poedit](https://poedit.net/) is a comfortable one. Keep `{}` placeholders as they are.
+2. Add the language's name in its own language to `NATIVE_NAMES` in `src/bin/arcthumb-config/locale.rs`. That is what the dropdown shows. `cargo test` fails with a pointer to this table if it is missing.
+3. `cargo build` and open `arcthumb-config.exe`. The new language appears in the dropdown and is picked automatically when it matches the Windows display language.
+
+An entry left with an empty `msgstr` shows the English text, so a partial translation is fine to ship. Entries marked `fuzzy` are treated as untranslated.
+
+After changing strings in `main.slint`, regenerate the template and merge it into the existing catalogs (`msgmerge` is part of gettext; on Windows, `winget install gettext` or Poedit's "Update from POT"):
+
+```powershell
+cargo install slint-tr-extractor --locked
+slint-tr-extractor -d arcthumb --package-name ArcThumb --no-default-translation-context -o lang/arcthumb.pot ui/main.slint
+msgmerge --update lang/ja/LC_MESSAGES/arcthumb.po lang/arcthumb.pot
+```
+
+`--no-default-translation-context` matches the `DefaultTranslationContext::None` setting in `build.rs`; without it the catalogs would need a `msgctxt` on every entry.
+
 ### Regenerating the icon
 
 If you change `assets/icon.png`, run `cargo run --example make_icon` to rebuild the multi-resolution `assets/icon.ico` that gets embedded into the DLL and the config exe.
@@ -196,7 +228,7 @@ If you change `assets/icon.png`, run `cargo run --example make_icon` to rebuild 
 
 ### Thumbnails don't update after installing
 
-Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a comic file before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:
+Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a folder of archives before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:
 
 ```powershell
 Stop-Process -Name explorer -Force
@@ -251,6 +283,6 @@ Third-party components redistributed with `arcthumb-config.exe` are listed in [T
 
 ## Credits
 
-The idea comes from [CBXShell](https://github.com/T800G/CBXShell) by T800 Productions and [DarkThumbs](https://github.com/fire-eggs/DarkThumbs) (originally by kaioa, now maintained by fire-eggs). The implementation uses [windows-rs](https://github.com/microsoft/windows-rs) for COM, [image](https://github.com/image-rs/image) for decoding, [zip](https://github.com/zip-rs/zip2) / [unrar](https://github.com/muja/unrar.rs) / [sevenz-rust](https://crates.io/crates/sevenz-rust) / [tar](https://github.com/alexcrichton/tar-rs) for archives, and [Slint](https://slint.dev/) for the configuration dialog.
+The idea comes from [CBXShell](https://github.com/T800G/CBXShell) by T800 Productions and [DarkThumbs](https://github.com/fire-eggs/DarkThumbs) (originally by kaioa, now maintained by fire-eggs). The implementation uses [windows-rs](https://github.com/microsoft/windows-rs) for COM, [image](https://github.com/image-rs/image) for decoding, [zip](https://github.com/zip-rs/zip2) / [unrar](https://github.com/muja/unrar.rs) / [sevenz-rust2](https://github.com/hasenbanck/sevenz-rust2) / [tar](https://github.com/alexcrichton/tar-rs) for archives, and [Slint](https://slint.dev/) for the configuration dialog.
 
 Bug reports and feature requests go to [GitHub Issues](https://github.com/citrussoda-com/ArcThumb/issues).

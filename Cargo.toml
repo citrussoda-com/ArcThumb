@@ -2,7 +2,7 @@
 name = "arcthumb"
 version = "0.12.0"
 edition = "2024"
-description = "Windows Shell Extension that generates Explorer thumbnails and preview-pane previews for comic-book archives (ZIP/CBZ/RAR/CBR/7Z/CB7/CBT) and ebooks (EPUB/FB2/MOBI/AZW/AZW3)."
+description = "Windows Shell Extension that generates Explorer thumbnails and preview-pane previews for archive files (ZIP/RAR/7Z/CBZ/CBR/CB7/CBT) and ebooks (EPUB/FB2/MOBI/AZW/AZW3)."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/citrussoda-com/ArcThumb"
 readme = "README.md"
@@ -32,13 +32,11 @@ default = ["jxl"]
 # compiled in. We take sse42 + avx and skip avx512, which costs
 # another ~435 KB and is fused off on consumer Intel chips from 12th
 # gen onward.
-#
-# Build without it with: cargo build --release --no-default-features
 jxl = ["dep:jxl-image-rs-integration"]
 
 [dependencies]
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
@@ -55,13 +53,21 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ]}
 winreg = "0.56"
-zip = { version = "8", default-features = false, features = ["deflate"] }
-sevenz-rust = "0.6"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# 7z reader. `sevenz-rust2` is the maintained fork of the original
+# `sevenz-rust` (whose repo is gone and whose last release was
+# 2024-07). The DLL only decodes, so the default features are off:
+# that drops the LZMA encoder, AES-256 (encrypted archives are
+# unsupported anyway) and the path-based helpers. LZMA/LZMA2/COPY and
+# the BCJ filters are always compiled in, which is what the old crate
+# gave us. The `compress` feature is re-enabled for tests only (see
+# dev-dependencies) so the unit tests can build fixtures in memory.
+sevenz-rust2 = { version = "0.23", default-features = false }
 unrar = "0.5"
 tar = "0.4"
 # Streaming XML parser used by the ebook backends (EPUB, FB2). Pure
-# Rust, no allocator surprises, used by widely-deployed crates like
-# `zip` and `sevenz-rust` already so it pulls no new dependencies.
+# Rust, no allocator surprises, already used by widely-deployed crates
+# like `zip` so it pulls in little that is new.
 quick-xml = "0.42"
 # Used by the FB2 backend to decode the base64-encoded images that
 # FictionBook embeds inline in the document. Pure Rust, ~25 KB.
@@ -74,6 +80,10 @@ mobi = "0.8"
 image = { version = "0.25", default-features = false, features = [
     "jpeg", "png", "gif", "bmp", "tiff", "ico", "webp",
 ] }
+# SIMD resizer, over ten times faster than the one in `image` when a
+# full-size page is shrunk to a thumbnail, and it weights colours by
+# alpha. Pure Rust; picks the instruction set at run time.
+fast_image_resize = { version = "6", features = ["image"] }
 # Direct jpeg-decoder dep to access DCT-scale decoding (1/2, 1/4,
 # 1/8). The image crate's `JpegDecoder` wraps zune-jpeg as of 0.25
 # and no longer exposes `.scale()`, so we call the underlying
@@ -81,7 +91,7 @@ image = { version = "0.25", default-features = false, features = [
 # compiled. Only used for large-JPEG sources; other formats skip
 # this decoder entirely.
 jpeg-decoder = "0.3"
-jxl-image-rs-integration = { version = "0.7", optional = true, default-features = false, features = [
+jxl-image-rs-integration = { version = "0.8", optional = true, default-features = false, features = [
     "sse42",
     "avx",
 ] }
@@ -91,11 +101,12 @@ jxl-image-rs-integration = { version = "0.7", optional = true, default-features 
 # icon size. Only pulled onto the hot path when the label overlay is
 # enabled; it is off by default.
 ab_glyph = "0.2"
-# Slint is the GUI toolkit for the `arcthumb-config` binary. Strings
-# are passed from Rust to the Slint UI via properties for now; the
-# language is picked at startup from the registry override and OS
-# locale. Switching to `@tr(...)` + gettext is a future refactor
-# tracked in TODO.md.
+# Slint is the GUI toolkit for the `arcthumb-config` binary. UI
+# strings are `@tr("...")` literals in `ui/main.slint`; `build.rs`
+# bundles the `.po` catalogs under `lang/` into the binary (Slint's
+# `gettext` feature is Unix-only, so bundling is the Windows route)
+# and `locale.rs` picks the language at startup from the registry
+# override and the Windows display language.
 #
 # We pin to the software renderer instead of the default femtovg
 # (OpenGL ES 2.0) so the config dialog still launches on hosts
@@ -123,8 +134,17 @@ embed-resource = "3"
 # via `slint::include_modules!()`. Keep the version in sync with the
 # `slint` runtime crate above.
 slint-build = "1.15"
+# `.po` parser used by build.rs to fill untranslated entries with
+# their English msgid before Slint bundles the catalogs (Slint would
+# otherwise show them as empty strings). Same crate slint-build uses
+# internally, so it adds nothing to the dependency tree.
+rspolib = "0.1"
 
 [dev-dependencies]
+# The archive unit tests build 7z fixtures in memory with
+# `ArchiveWriter`, which lives behind the `compress` feature. Cargo's
+# resolver keeps dev-dependency features out of the release DLL.
+sevenz-rust2 = { version = "0.23", default-features = false, features = ["compress"] }
 # Headless backend for Slint so the arcthumb-config GUI tests can
 # create real Slint components and exercise the property setters /
 # getters / callbacks without bringing up a window or requiring a
@@ -134,8 +154,8 @@ i-slint-backend-testing = "1.15"
 # Integration tests need to call Win32 APIs directly (LoadLibrary,
 # GetProcAddress, SHCreateMemStream, GDI cleanup) and to talk to
 # arcthumb.dll across the COM ABI like Explorer would.
-windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows-core = "0.101"
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
@@ -145,7 +165,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ]}
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 # Used by archive::tests to compute the file/header CRCs needed to
 # hand-craft a minimal RAR4 fixture in-memory (RAR is a proprietary

@@ -8,9 +8,8 @@
 //!   gives us a stream over the target file) and `IThumbnailProvider`
 //!   (Explorer asks us for an HBITMAP of a given size).
 //!
-//! Phase 1 ignores the stream entirely and always returns a solid-color
-//! dummy bitmap. Phase 2 will actually parse the ZIP from the stream
-//! and decode the first image.
+//! The whole way from the stream to the bitmap is in
+//! `try_generate_thumbnail`.
 
 use std::cell::RefCell;
 use std::error::Error as StdError;
@@ -29,7 +28,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, Ref, Result, implement};
 
-use crate::{alog, archive, bitmap, decode, limits, overlay, settings, stream::ComStreamReader};
+use crate::{
+    alog, archive, bitmap, decode, limits, overlay, resize, settings, stream::ComStreamReader,
+};
 
 /// End-to-end: stream → archive → first image bytes → decode → resize → HBITMAP.
 ///
@@ -39,7 +40,7 @@ fn try_generate_thumbnail(
     stream: IStream,
     cx: u32,
 ) -> std::result::Result<HBITMAP, Box<dyn StdError>> {
-    let settings = settings::current();
+    let settings = &settings::current();
 
     // Recover the on-disk extension (when the host exposes a name on
     // the stream) so the identification label can read "CBZ" instead
@@ -48,14 +49,6 @@ fn try_generate_thumbnail(
     let file_ext = stream_file_ext(&stream);
 
     let reader = ComStreamReader::new(stream);
-    let extracted = archive::read_first_image_with_kind(reader, settings)?;
-    alog!(
-        "  picked: {} ({} bytes, ext={:?})",
-        extracted.name,
-        extracted.bytes.len(),
-        file_ext
-    );
-
     // Format-dispatching decoder with pre-decode size guards against
     // decompression bombs. `decode_for_thumbnail` additionally asks
     // the JPEG decoder to drop to a 1/2, 1/4 or 1/8 DCT scale when
@@ -63,20 +56,20 @@ fn try_generate_thumbnail(
     // multi-megapixel comic page is delivered at roughly twice the
     // target size instead of at full resolution, cutting the decode
     // cost by up to ~16×.
-    let img = decode::decode_for_thumbnail(&extracted.name, &extracted.bytes, cx)?;
+    let first = archive::decode_first_image(reader, settings, |name, bytes| {
+        alog!("  trying: {name} ({} bytes, ext={file_ext:?})", bytes.len());
+        decode::decode_for_thumbnail(name, bytes, cx)
+    })?;
+    let img = first.image;
     alog!("  decoded: {}x{}", img.width(), img.height());
 
-    // Preserve aspect ratio, fit inside cx × cx. `Triangle` (bilinear)
-    // is a good default — fast and visually fine at thumbnail sizes.
-    let mut resized = img
-        .resize(cx, cx, image::imageops::FilterType::Triangle)
-        .to_rgba8();
+    let mut resized = resize::fit_square(&img, cx)?;
     alog!("  resized: {}x{}", resized.width(), resized.height());
 
     // Bake the identification overlay (border / format label) when the
     // user has opted in. A no-op by default, so existing installs keep
     // the bare cover image.
-    overlay::apply_overlay(&mut resized, extracted.kind, file_ext.as_deref(), settings);
+    overlay::apply_overlay(&mut resized, first.kind, file_ext.as_deref(), settings);
 
     let hbmp = bitmap::from_rgba(&resized)?;
     Ok(hbmp)
@@ -166,20 +159,30 @@ impl IClassFactory_Impl for ArcThumbClassFactory_Impl {
 /// The COM object Explorer actually talks to for each thumbnail request.
 ///
 /// `stream` is populated by `IInitializeWithStream::Initialize`, then
-/// consumed (eventually) by `IThumbnailProvider::GetThumbnail`. Phase 1
-/// stores it but never reads from it.
-#[implement(IThumbnailProvider, IInitializeWithStream)]
+/// read by `IThumbnailProvider::GetThumbnail`.
+///
+/// `Agile = false` keeps COM from handing this object directly to other
+/// apartments; see the `Send`/`Sync` impls below.
+#[implement(IThumbnailProvider, IInitializeWithStream, Agile = false)]
 #[derive(Default)]
 pub struct ArcThumbProvider {
     stream: RefCell<Option<IStream>>,
 }
+
+// SAFETY: `#[implement]` requires `Send + Sync`, but `stream` is neither.
+// The class is registered with `ThreadingModel = "Apartment"` and is not
+// agile, so COM creates it in an STA and marshals every call from another
+// apartment, including the final `Release`, to that thread. The fields
+// are therefore only ever touched by one thread.
+unsafe impl Send for ArcThumbProvider {}
+unsafe impl Sync for ArcThumbProvider {}
 
 impl IInitializeWithStream_Impl for ArcThumbProvider_Impl {
     fn Initialize(&self, pstream: Ref<'_, IStream>, _grfmode: u32) -> Result<()> {
         // Initialize is trivial but we still guard it: the #[implement]
         // glue calls it across the COM ABI, so a panic here would be UB.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            *self.this.stream.borrow_mut() = pstream.cloned();
+            *self.stream.borrow_mut() = pstream.cloned();
             Ok(())
         }));
         match result {
@@ -233,7 +236,7 @@ impl ArcThumbProvider_Impl {
         // defensive.
         let size = clamp_thumbnail_size(cx);
 
-        let stream = self.this.stream.borrow().clone().ok_or_else(|| {
+        let stream = self.stream.borrow().clone().ok_or_else(|| {
             alog!("  no stream attached");
             windows::core::Error::from_hresult(E_FAIL)
         })?;

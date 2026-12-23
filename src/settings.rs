@@ -1,8 +1,8 @@
 //! User-tweakable settings, read from `HKCU\Software\ArcThumb`.
 //!
 //! All keys are optional. Missing or malformed keys fall back to the
-//! built-in defaults. Settings are loaded once per Explorer process
-//! and cached — changes take effect after restarting Explorer.
+//! built-in defaults. The shell extension reads them again for every
+//! thumbnail and preview, so a change applies to the next one.
 //!
 //! ## Registry layout
 //!
@@ -32,11 +32,10 @@
 //! deleted on the next save; `LEGACY_IMAGE_EXT_BITS` holds the frozen
 //! bit-to-name table that migration resolves through.
 //!
-//! Users can tweak these by hand in `regedit` until a proper config
-//! GUI (Phase 4f.2) exists.
+//! `arcthumb-config` is the GUI for these values. They can also be
+//! edited by hand in `regedit`.
 
 use std::cmp::Ordering;
-use std::sync::OnceLock;
 
 use winreg::RegKey;
 use winreg::enums::*;
@@ -307,10 +306,8 @@ impl Default for Settings {
 const SETTINGS_SUBKEY: &str = "Software\\ArcThumb";
 
 impl Settings {
-    /// Read settings from `HKCU\Software\ArcThumb` without touching the
-    /// process-wide cache. The config GUI uses this so each "Apply"
-    /// round sees fresh registry state.
-    pub fn load_from_registry_uncached() -> Self {
+    /// Read settings from `HKCU\Software\ArcThumb`.
+    pub fn load_from_registry() -> Self {
         Self::load_from_subkey(SETTINGS_SUBKEY)
     }
 
@@ -410,23 +407,27 @@ impl Settings {
     /// In [`CoverMode::Only`] a list with no cover-named image yields
     /// `None`, which the archive backends turn into a "no image" error
     /// and ultimately a default Explorer icon.
-    pub fn pick_first_image<T: ImageCandidate>(&self, mut items: Vec<T>) -> Option<T> {
+    pub fn pick_first_image<T: ImageCandidate>(&self, items: Vec<T>) -> Option<T> {
+        self.rank_images(items).into_iter().next()
+    }
+
+    /// Order the candidates from best to worst, dropping the ones that
+    /// must not be used at all. For backends that can only tell whether
+    /// an entry is usable by looking at it: they take the first usable
+    /// one instead of inspecting every entry up front.
+    pub fn rank_images<T: ImageCandidate>(&self, mut items: Vec<T>) -> Vec<T> {
         items.retain(|t| !is_junk_entry(t.name()));
-        if items.is_empty() {
-            return None;
-        }
         match self.sort_order {
             SortOrder::Alphabetical => items.sort_by(|a, b| a.name().cmp(b.name())),
             SortOrder::Natural => items.sort_by(|a, b| natural_cmp(a.name(), b.name())),
         }
         match self.cover_mode {
-            CoverMode::Ignore => items.into_iter().next(),
-            CoverMode::Prefer => match items.iter().position(|t| is_cover_name(t.name())) {
-                Some(pos) => Some(items.swap_remove(pos)),
-                None => items.into_iter().next(),
-            },
-            CoverMode::Only => items.into_iter().find(|t| is_cover_name(t.name())),
+            CoverMode::Ignore => {}
+            // Stable, so both halves keep the order from above.
+            CoverMode::Prefer => items.sort_by_key(|t| !is_cover_name(t.name())),
+            CoverMode::Only => items.retain(|t| is_cover_name(t.name())),
         }
+        items
     }
 
     fn save_to_subkey(&self, subkey: &str) -> std::io::Result<()> {
@@ -450,12 +451,15 @@ impl Settings {
     }
 }
 
-/// Process-wide cached settings. Loaded lazily on first use and
-/// held for the lifetime of the Explorer process. Restart Explorer
-/// to pick up registry edits.
-pub fn current() -> &'static Settings {
-    static CACHE: OnceLock<Settings> = OnceLock::new();
-    CACHE.get_or_init(Settings::load_from_registry_uncached)
+/// The settings to use for one thumbnail or preview request.
+///
+/// Not cached on purpose. Thumbnails are made in a `dllhost.exe`
+/// surrogate that outlives an Explorer restart by minutes, so a
+/// per-process cache would keep applying the old settings while
+/// "Regenerate thumbnails" rebuilds everything. The handful of
+/// registry reads is negligible next to decoding an image.
+pub fn current() -> Settings {
+    Settings::load_from_registry()
 }
 
 /// Allocation-free case-insensitive suffix check on ASCII bytes.
@@ -715,6 +719,17 @@ mod tests {
         assert_eq!(
             Settings::default().pick_first_image(names),
             Some("cover.jpg".to_string())
+        );
+    }
+
+    #[test]
+    fn rank_images_puts_covers_first_and_keeps_the_order_otherwise() {
+        let names: Vec<String> = ["p10.jpg", "x/cover.jpg", "p2.jpg", "a/cover.png"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            Settings::default().rank_images(names),
+            ["a/cover.png", "x/cover.jpg", "p2.jpg", "p10.jpg"]
         );
     }
 

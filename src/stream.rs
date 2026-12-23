@@ -1,6 +1,6 @@
 //! Adapter that lets a COM `IStream` be used as a Rust `Read + Seek`.
 //!
-//! The `zip`, `unrar`, and `sevenz-rust` crates all want a
+//! The `zip`, `unrar`, and `sevenz-rust2` crates all want a
 //! `std::io::Read + Seek` source. Explorer hands us an `IStream` via
 //! `IInitializeWithStream::Initialize`. This file bridges the two.
 
@@ -82,8 +82,8 @@ mod tests {
 
     #[implement(IStream, ISequentialStream)]
     struct MemStream {
-        data: std::cell::RefCell<Vec<u8>>,
-        pos: std::cell::Cell<usize>,
+        data: Vec<u8>,
+        pos: std::sync::Mutex<usize>,
     }
 
     impl MemStream {
@@ -93,8 +93,8 @@ mod tests {
         #[allow(clippy::new_ret_no_self)]
         fn new(data: Vec<u8>) -> IStream {
             Self {
-                data: std::cell::RefCell::new(data),
-                pos: std::cell::Cell::new(0),
+                data,
+                pos: std::sync::Mutex::new(0),
             }
             .into()
         }
@@ -102,16 +102,19 @@ mod tests {
 
     impl ISequentialStream_Impl for MemStream_Impl {
         fn Read(&self, pv: *mut c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
-            let data = self.data.borrow();
-            let pos = self.pos.get();
-            let available = data.len().saturating_sub(pos);
+            let mut pos = self.pos.lock().unwrap();
+            let available = self.data.len().saturating_sub(*pos);
             let to_read = (cb as usize).min(available);
             if to_read > 0 && !pv.is_null() {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(data[pos..].as_ptr(), pv as *mut u8, to_read);
+                    std::ptr::copy_nonoverlapping(
+                        self.data[*pos..].as_ptr(),
+                        pv as *mut u8,
+                        to_read,
+                    );
                 }
             }
-            self.pos.set(pos + to_read);
+            *pos += to_read;
             if !pcbread.is_null() {
                 unsafe { *pcbread = to_read as u32 };
             }
@@ -130,18 +133,18 @@ mod tests {
             dworigin: STREAM_SEEK,
             plibnewposition: *mut u64,
         ) -> Result<()> {
-            let data = self.data.borrow();
-            let len = data.len() as i64;
+            let mut pos = self.pos.lock().unwrap();
+            let len = self.data.len() as i64;
             let new_pos = match dworigin {
                 STREAM_SEEK_SET => dlibmove,
-                STREAM_SEEK_CUR => self.pos.get() as i64 + dlibmove,
+                STREAM_SEEK_CUR => *pos as i64 + dlibmove,
                 STREAM_SEEK_END => len + dlibmove,
                 _ => return Err(E_FAIL.into()),
             };
             if new_pos < 0 || new_pos > len {
                 return Err(E_FAIL.into());
             }
-            self.pos.set(new_pos as usize);
+            *pos = new_pos as usize;
             if !plibnewposition.is_null() {
                 unsafe { *plibnewposition = new_pos as u64 };
             }

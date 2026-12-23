@@ -102,6 +102,7 @@ pub trait CliOps {
     fn unregister_clsid(&self, scope: Scope) -> io::Result<()>;
     fn unregister_preview_clsid(&self, scope: Scope) -> io::Result<()>;
     fn notify_assoc_changed(&self);
+    fn remove_temp_files(&self);
 }
 
 pub struct RealCliOps;
@@ -154,6 +155,9 @@ impl CliOps for RealCliOps {
     }
     fn notify_assoc_changed(&self) {
         registry::notify_assoc_changed();
+    }
+    fn remove_temp_files(&self) {
+        arcthumb::remove_temp_files();
     }
 }
 
@@ -246,6 +250,11 @@ pub fn run_install_in(ops: &dyn CliOps, scope: Scope) -> i32 {
 /// is already absent counts as removed, so any error here is a key
 /// that exists and could not be deleted (typically access denied on
 /// HKLM without elevation).
+///
+/// Temp files left by an interrupted RAR thumbnail go too, but only
+/// from the `%TEMP%` of the account running the uninstaller.
+/// `HKCU\Software\ArcThumb` is kept on purpose, so a reinstall picks
+/// the user's settings up again.
 pub fn run_uninstall(ops: &dyn CliOps) -> i32 {
     let mut complete = true;
     for scope in Scope::ALL.iter().copied() {
@@ -257,6 +266,8 @@ pub fn run_uninstall(ops: &dyn CliOps) -> i32 {
         complete &= ops.unregister_preview_clsid(scope).is_ok();
     }
     ops.notify_assoc_changed();
+    // After unregistering, so no new thumbnail request spools another.
+    ops.remove_temp_files();
     if complete {
         EXIT_OK
     } else {
@@ -278,6 +289,7 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fail_on: RefCell<Vec<String>>,
         notify_called: RefCell<bool>,
+        temp_files_removed: RefCell<bool>,
         /// Registry state an earlier install left behind. `None` means
         /// nothing is installed (the default).
         previous: Option<PreviousInstall>,
@@ -297,6 +309,7 @@ mod tests {
                 calls: RefCell::new(Vec::new()),
                 fail_on: RefCell::new(Vec::new()),
                 notify_called: RefCell::new(false),
+                temp_files_removed: RefCell::new(false),
                 previous: None,
             }
         }
@@ -400,6 +413,9 @@ mod tests {
         }
         fn notify_assoc_changed(&self) {
             *self.notify_called.borrow_mut() = true;
+        }
+        fn remove_temp_files(&self) {
+            *self.temp_files_removed.borrow_mut() = true;
         }
     }
 
@@ -614,6 +630,7 @@ mod tests {
         let ops = MockCliOps::new();
         assert_eq!(run_uninstall(&ops), EXIT_OK);
         assert!(*ops.notify_called.borrow());
+        assert!(*ops.temp_files_removed.borrow());
 
         let calls = ops.calls.borrow();
         // Per scope: thumbnail + preview unbind per extension, then
@@ -666,5 +683,6 @@ mod tests {
         let per_scope = registry::EXTENSIONS.len() * 2 + 2;
         assert_eq!(ops.calls.borrow().len(), per_scope * 2, "nothing skipped");
         assert!(*ops.notify_called.borrow());
+        assert!(*ops.temp_files_removed.borrow());
     }
 }

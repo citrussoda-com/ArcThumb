@@ -29,9 +29,12 @@ use std::ffi::{OsString, c_void};
 use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
-use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HBITMAP, HGDIOBJ};
+use windows::Win32::Foundation::{COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
+use windows::Win32::Graphics::Gdi::{
+    BITMAP, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IClassFactory, IStream,
 };
@@ -42,7 +45,8 @@ use windows::Win32::UI::Shell::{
     IPreviewHandler, IThumbnailProvider, SHCreateMemStream, WTS_ALPHATYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, IsWindow, WINDOW_EX_STYLE, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE,
+    PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, w};
 
@@ -61,9 +65,14 @@ type DllGetClassObjectFn = unsafe extern "system" fn(
 
 /// Locate `arcthumb.dll` relative to the running test executable.
 ///
-/// Cargo lays out test binaries as `target/<profile>/deps/<name>-<hash>.exe`
-/// and the cdylib alongside `target/<profile>/arcthumb.dll`. Walking
-/// up two parents from the test exe lands us in the profile dir.
+/// The cdylib ends up at `target/<profile>/arcthumb.dll`. Where the
+/// test binary sits below that profile dir depends on the Cargo version:
+///
+/// - up to 1.99: `target/<profile>/deps/<name>-<hash>.exe`
+/// - 1.100 on:   `target/<profile>/build/<package>/<hash>/.../<name>.exe`
+///
+/// So we walk up to the `deps` or `build` directory and take its parent
+/// instead of counting a fixed number of levels.
 ///
 /// **Important**: some test runners (notably `cargo llvm-cov`) invoke
 /// `cargo test --tests`, which only builds test targets and skips the
@@ -74,11 +83,11 @@ type DllGetClassObjectFn = unsafe extern "system" fn(
 /// black-box pass/fail.
 fn locate_dll() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    // <target>/<profile>/deps/com_integration-HASH.exe
     let profile_dir = exe
-        .parent() // deps/
+        .ancestors()
+        .find(|p| p.ends_with("deps") || p.ends_with("build"))
         .and_then(|p| p.parent()) // <profile>/
-        .expect("test exe should be inside target/<profile>/deps/");
+        .expect("test exe should be inside target/<profile>/{deps,build}/");
     let target_dir = profile_dir
         .parent() // target/  (or target/llvm-cov-target/)
         .expect("profile dir should have a parent")
@@ -124,13 +133,17 @@ fn to_wide(path: &std::path::Path) -> Vec<u16> {
         .collect()
 }
 
+// GDI colours are 0x00BBGGRR.
+const RED: COLORREF = COLORREF(0x0000_00FF);
+const BLUE: COLORREF = COLORREF(0x00FF_0000);
+
 /// Build a tiny in-memory PNG so we have realistic image bytes for
 /// the archive entry. Using the `image` crate keeps the fixture
 /// self-contained and reproducible across CI machines.
-fn make_tiny_png() -> Vec<u8> {
+fn make_tiny_png(color: COLORREF) -> Vec<u8> {
     use image::{ImageBuffer, Rgba};
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_fn(4, 4, |_, _| Rgba([255, 0, 0, 255]));
+    let [r, g, b, _] = color.0.to_le_bytes();
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(4, 4, Rgba([r, g, b, 255]));
     let mut out = Vec::new();
     image::DynamicImage::ImageRgba8(img)
         .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
@@ -139,9 +152,9 @@ fn make_tiny_png() -> Vec<u8> {
 }
 
 /// Wrap a single PNG in an in-memory ZIP and return the bytes.
-fn make_test_zip() -> Vec<u8> {
+fn make_test_zip(color: COLORREF) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
-    let png = make_tiny_png();
+    let png = make_tiny_png(color);
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
@@ -244,7 +257,7 @@ fn end_to_end_thumbnail_via_dll() {
         provider_unknown.cast().expect("cast to IThumbnailProvider");
 
     // ---- Step 6: build a fake archive stream -------------------
-    let zip_bytes = make_test_zip();
+    let zip_bytes = make_test_zip(RED);
     let stream: IStream =
         unsafe { SHCreateMemStream(Some(&zip_bytes)) }.expect("SHCreateMemStream returned None");
 
@@ -407,6 +420,35 @@ fn create_hidden_parent() -> HWND {
     hwnd
 }
 
+/// Dispatch everything waiting in this thread's message queue.
+fn pump_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Run the message loop until the pixel at (200, 200) of `hwnd` has the
+/// colour `expected`, for at most five seconds. Returns the last colour.
+fn wait_for_centre(hwnd: HWND, expected: COLORREF) -> COLORREF {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        pump_messages();
+        let color = unsafe {
+            let dc = GetDC(Some(hwnd));
+            let color = GetPixel(dc, 200, 200);
+            ReleaseDC(Some(hwnd), dc);
+            color
+        };
+        if color == expected || Instant::now() >= deadline {
+            return color;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn preview_class_factory_creates_handler() {
     let _com = ComApartment::enter();
@@ -436,7 +478,7 @@ fn preview_handler_end_to_end() {
 
     // Build the same in-memory ZIP fixture the thumbnail end-to-end
     // test uses.
-    let zip_bytes = make_test_zip();
+    let zip_bytes = make_test_zip(RED);
     let stream: IStream =
         unsafe { SHCreateMemStream(Some(&zip_bytes)) }.expect("SHCreateMemStream returned None");
     unsafe { init.Initialize(&stream, 0).expect("Initialize failed") };
@@ -460,6 +502,26 @@ fn preview_handler_end_to_end() {
     assert!(!child.is_invalid(), "child HWND is invalid");
     let alive = unsafe { IsWindow(Some(child)) };
     assert!(alive.as_bool(), "child window not alive after DoPreview");
+
+    // The image has to reach the screen by itself: DoPreview schedules
+    // the final bitmap on a timer, and nothing else invalidates the
+    // window here.
+    unsafe {
+        let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+    }
+    let shown = wait_for_centre(child, RED);
+    assert_eq!(shown, RED, "cover never appeared in the preview");
+
+    // The next file replaces it, even without an Unload in between and
+    // with an image of the same size.
+    let next = unsafe { SHCreateMemStream(Some(&make_test_zip(BLUE))) }
+        .expect("SHCreateMemStream returned None");
+    unsafe {
+        init.Initialize(&next, 0).expect("second Initialize failed");
+        preview.DoPreview().expect("second DoPreview failed");
+    }
+    let shown = wait_for_centre(child, BLUE);
+    assert_eq!(shown, BLUE, "preview still shows the previous file");
 
     // Unload should tear it down.
     unsafe { preview.Unload().expect("Unload failed") };

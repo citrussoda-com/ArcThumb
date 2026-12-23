@@ -43,10 +43,11 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::QName;
 use quick_xml::reader::Reader;
+
+use super::xml::{attr_value, local_name_eq};
 
 /// Try to extract the cover image from raw FB2 document bytes.
 ///
@@ -73,35 +74,16 @@ pub fn try_extract_cover(xml_bytes: &[u8]) -> Option<(String, Vec<u8>)> {
 // XML parsing helpers
 // =============================================================================
 
-/// Strip an XML namespace prefix (`l:href` → `href`).
-fn strip_namespace(name: &str) -> &str {
-    match name.find(':') {
-        Some(idx) => &name[idx + 1..],
-        None => name,
-    }
-}
-
-/// True if the local name (with any namespace prefix removed) of
-/// `e`'s tag matches `expected`. Takes a `QName` so it works for
-/// both `BytesStart` (open tag) and `BytesEnd` (close tag).
-fn qname_local_eq(qname: QName, expected: &str) -> bool {
-    strip_namespace(qname.as_ref()) == expected
-}
-
-/// Look up an attribute value by local name. Decodes XML character
-/// entities so e.g. `&amp;` survives the round-trip.
-fn attr_value(e: &BytesStart, key: &str) -> Option<String> {
-    for attr in e.attributes().flatten() {
-        let qname = attr.key;
-        let local = strip_namespace(qname.as_ref());
-        if local == key {
-            return attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map(|cow| cow.into_owned());
-        }
-    }
-    None
+/// A reader that puts up with end tags that are missing or in the wrong
+/// order. Hand-edited books have them in the body text, and by default
+/// the first one would stop us before we reach the `<binary>` elements,
+/// which come last.
+fn lenient_reader(xml: &str) -> Reader<&[u8]> {
+    let mut reader = Reader::from_str(xml);
+    let config = reader.config_mut();
+    config.check_end_names = false;
+    config.allow_unmatched_ends = true;
+    reader
 }
 
 // =============================================================================
@@ -109,7 +91,7 @@ fn attr_value(e: &BytesStart, key: &str) -> Option<String> {
 // =============================================================================
 
 fn find_cover_id(xml: &str) -> Option<String> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = lenient_reader(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -120,8 +102,16 @@ fn find_cover_id(xml: &str) -> Option<String> {
 
     loop {
         match reader.read_event_into(&mut buf) {
+            // `<image …></image>` arrives as a start tag, not as an
+            // empty element.
             Ok(Event::Start(e)) => {
                 update_section_depth(e.name(), 1, &mut in_title_info, &mut in_coverpage);
+                if in_title_info > 0
+                    && in_coverpage > 0
+                    && let Some(id) = cover_image_id(&e)
+                {
+                    return Some(id);
+                }
             }
             Ok(Event::End(e)) => {
                 update_section_depth(e.name(), -1, &mut in_title_info, &mut in_coverpage);
@@ -142,9 +132,9 @@ fn find_cover_id(xml: &str) -> Option<String> {
 /// the same name is entered (`delta = 1`) or exited (`delta = -1`).
 /// Other tags are ignored.
 fn update_section_depth(name: QName, delta: i32, in_title_info: &mut i32, in_coverpage: &mut i32) {
-    if qname_local_eq(name, "title-info") {
+    if local_name_eq(name, "title-info") {
         *in_title_info += delta;
-    } else if qname_local_eq(name, "coverpage") {
+    } else if local_name_eq(name, "coverpage") {
         *in_coverpage += delta;
     }
 }
@@ -153,7 +143,7 @@ fn update_section_depth(name: QName, delta: i32, in_title_info: &mut i32, in_cov
 /// Returns `None` if `e` is not an `<image>`, has no `href`, or
 /// resolves to the empty string after stripping the leading `#`.
 fn cover_image_id(e: &BytesStart) -> Option<String> {
-    if !qname_local_eq(e.name(), "image") {
+    if !local_name_eq(e.name(), "image") {
         return None;
     }
     let href = attr_value(e, "href")?;
@@ -191,7 +181,7 @@ fn extract_binary_matching<F>(xml: &str, matcher: F) -> Option<(String, Vec<u8>)
 where
     F: Fn(&str, Option<&str>) -> bool,
 {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = lenient_reader(xml);
     // We must NOT trim text inside <binary> or quick-xml will
     // collapse whitespace runs in ways that change base64 padding.
     // We strip whitespace ourselves in `BinaryCollector::finish`.
@@ -246,7 +236,7 @@ impl BinaryCollector {
     where
         F: Fn(&str, Option<&str>) -> bool,
     {
-        if self.is_active() || !qname_local_eq(e.name(), "binary") {
+        if self.is_active() || !local_name_eq(e.name(), "binary") {
             return;
         }
         let Some(id) = attr_value(e, "id") else {
@@ -264,7 +254,7 @@ impl BinaryCollector {
     /// Returns `true` if `e` is the closing `</binary>` for the
     /// element we entered, signalling the caller to stop reading.
     fn try_exit(&self, e: &quick_xml::events::BytesEnd) -> bool {
-        self.is_active() && qname_local_eq(e.name(), "binary")
+        self.is_active() && local_name_eq(e.name(), "binary")
     }
 
     /// Append a chunk of `Text` or `CData` content. quick-xml hands us
@@ -560,7 +550,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Helper-level tests added with the Phase 3 refactor.
+    // Helper-level tests.
     //
     // The tests above exercise `try_extract_cover` end-to-end via small
     // FB2 strings. The tests below pin the contract of the individual
@@ -669,7 +659,7 @@ mod tests {
 
     #[test]
     fn update_section_depth_namespace_prefix_is_handled_by_qname_eq() {
-        // qname_local_eq strips namespaces, so a `fb:title-info`
+        // local_name_eq strips namespaces, so a `fb:title-info`
         // event still bumps the counter.
         let mut ti = 0;
         let mut cp = 0;
@@ -831,5 +821,35 @@ mod tests {
         // id had no dot, so synthesize_filename appended the
         // content-type-derived extension.
         assert_eq!(name, "cover.png");
+    }
+
+    #[test]
+    fn cover_image_written_with_an_end_tag_is_found() {
+        assert_eq!(cover_of("<image l:href=\"#c\"></image>", ""), b"cover");
+    }
+
+    #[test]
+    fn broken_nesting_in_the_body_does_not_hide_the_cover() {
+        for body in [
+            "<p><b>a</p></b>",
+            "<p>a</p></p>",
+            "<p><b>a</p>",
+            "</x></y></z></w></v>",
+        ] {
+            assert_eq!(cover_of("<image l:href=\"#c\"/>", body), b"cover", "{body}");
+        }
+    }
+
+    /// Extract from a book with two images, the cover being the second.
+    fn cover_of(image: &str, body: &str) -> Vec<u8> {
+        let xml = format!(
+            "<FictionBook xmlns:l=\"x\"><description><title-info><coverpage>{image}</coverpage>\
+             </title-info></description><body>{body}</body>\
+             <binary id=\"o\" content-type=\"image/png\">{}</binary>\
+             <binary id=\"c\" content-type=\"image/png\">{}</binary></FictionBook>",
+            BASE64.encode("other"),
+            BASE64.encode("cover"),
+        );
+        try_extract_cover(xml.as_bytes()).expect("cover").1
     }
 }

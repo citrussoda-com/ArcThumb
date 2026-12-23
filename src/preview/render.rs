@@ -8,8 +8,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, COLOR_WINDOW, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
-    STRETCH_HALFTONE, SelectObject, SetStretchBltMode, StretchBlt,
+    EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    SRCCOPY, STRETCH_HALFTONE, SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::bitmap;
+use crate::{bitmap, resize};
 
 use super::ArcThumbPreviewHandler;
 
@@ -103,7 +103,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ArcThumbPreviewHandler;
                 let _ = catch_unwind(AssertUnwindSafe(|| {
                     if !ptr.is_null() {
-                        paint(hwnd, &*ptr, false);
+                        paint(hwnd, &*ptr);
                     } else {
                         paint_empty(hwnd);
                     }
@@ -114,8 +114,12 @@ unsafe extern "system" fn preview_wnd_proc(
                 let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER_ID);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ArcThumbPreviewHandler;
                 let _ = catch_unwind(AssertUnwindSafe(|| {
-                    if !ptr.is_null() {
-                        paint(hwnd, &*ptr, true);
+                    if !ptr.is_null() && rebuild_cache(hwnd, &*ptr) {
+                        // Draw through WM_PAINT. `BeginPaint` clips to the
+                        // window's update region, which is empty while a
+                        // timer message is handled, so painting from here
+                        // would not reach the screen.
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }));
                 LRESULT(0)
@@ -161,12 +165,50 @@ fn paint_empty(hwnd: HWND) {
     let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
-/// Paint the preview image. When `commit` is true (fired by
-/// WM_TIMER), build a pixel-perfect bitmap at the current size.
-/// When false (WM_PAINT during drag-resize), either reuse the
-/// cache if size matches, or stretch the stale cache and schedule
-/// a debounced rebuild.
-fn paint(hwnd: HWND, this: &ArcThumbPreviewHandler, commit: bool) {
+/// Build a pixel-perfect bitmap of the source at the window's current
+/// size and store it in the cache. Returns `true` if the cache changed
+/// and the window has to be repainted.
+fn rebuild_cache(hwnd: HWND, this: &ArcThumbPreviewHandler) -> bool {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+
+    let source = this.source.borrow();
+    let Some(img) = source.as_ref() else {
+        return false;
+    };
+    let (dest_w, dest_h, _, _) = fit_inside(
+        img.width(),
+        img.height(),
+        client.right - client.left,
+        client.bottom - client.top,
+    );
+    if dest_w <= 0 || dest_h <= 0 {
+        return false;
+    }
+
+    let Ok(mut resized) = resize::exact(img, dest_w as u32, dest_h as u32) else {
+        return false;
+    };
+    // The cached bitmap is drawn with BitBlt, which ignores alpha, so
+    // bake the window colour in behind it.
+    if img.color().has_alpha() {
+        bitmap::flatten_onto(&mut resized, system_window_rgb());
+    }
+    let Ok(hbitmap) = bitmap::from_rgba(&resized) else {
+        return false;
+    };
+    *this.cache.borrow_mut() = Some(CachedBitmap {
+        width: dest_w,
+        height: dest_h,
+        hbitmap,
+    });
+    true
+}
+
+/// Paint the preview image: blit the cached bitmap if it matches the
+/// current size, otherwise stretch the stale one as a placeholder and
+/// schedule a debounced [`rebuild_cache`].
+fn paint(hwnd: HWND, this: &ArcThumbPreviewHandler) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
 
@@ -186,7 +228,7 @@ fn paint(hwnd: HWND, this: &ArcThumbPreviewHandler, commit: bool) {
     if let Some(img) = source.as_ref() {
         let (dest_w, dest_h, off_x, off_y) = fit_inside(img.width(), img.height(), cw, ch);
         if dest_w > 0 && dest_h > 0 {
-            let mut cache = this.cache.borrow_mut();
+            let cache = this.cache.borrow();
             let size_matches = cache
                 .as_ref()
                 .is_some_and(|c| c.width == dest_w && c.height == dest_h);
@@ -194,31 +236,9 @@ fn paint(hwnd: HWND, this: &ArcThumbPreviewHandler, commit: bool) {
             if size_matches {
                 // Exact match — blit directly, no timer needed.
                 blit_cached(hdc, cache.as_ref().unwrap(), off_x, off_y);
-            } else if commit {
-                // Timer fired — build the pixel-perfect bitmap now.
-                let mut resized = img
-                    .resize_exact(
-                        dest_w as u32,
-                        dest_h as u32,
-                        image::imageops::FilterType::Triangle,
-                    )
-                    .to_rgba8();
-                // The cached bitmap is drawn with BitBlt, which ignores
-                // alpha, so bake the window colour in behind it.
-                if img.color().has_alpha() {
-                    bitmap::flatten_onto(&mut resized, system_window_rgb());
-                }
-                if let Ok(hbmp) = bitmap::from_rgba(&resized) {
-                    *cache = Some(CachedBitmap {
-                        width: dest_w,
-                        height: dest_h,
-                        hbitmap: hbmp,
-                    });
-                    blit_cached(hdc, cache.as_ref().unwrap(), off_x, off_y);
-                }
             } else {
-                // Mid-drag — stretch the stale cache as a placeholder
-                // and schedule a debounced rebuild.
+                // First paint or mid-drag — stretch the stale cache (if
+                // any) as a placeholder and schedule a debounced rebuild.
                 if let Some(c) = cache.as_ref() {
                     stretch_cached(hdc, c, off_x, off_y, dest_w, dest_h);
                 }

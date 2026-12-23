@@ -77,7 +77,11 @@ const IID_IPREVIEWHANDLER: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 /// AppID of the standard preview-host surrogate. Setting this on
 /// the CLSID key tells COM to load our DLL inside `prevhost.exe`
 /// (per-user, no admin needed; isolation handled by Windows).
-const PREVHOST_APPID: &str = "{534A1E02-D58F-44f0-B58B-36CBED287C7C}";
+///
+/// This is the host with the same bitness as Windows. The other one,
+/// `{534A1E02-D58F-44f0-B58B-36CBED287C7C}`, starts the 32-bit
+/// `prevhost.exe` on 64-bit Windows, which can't load our 64-bit DLL.
+const PREVHOST_APPID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
 
 /// File extensions that ArcThumb handles.
 pub const EXTENSIONS: &[&str] = &[
