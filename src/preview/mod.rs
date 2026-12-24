@@ -2,9 +2,11 @@
 //!
 //! Mirrors the architecture of `com::ArcThumbProvider`, but instead
 //! of returning a single HBITMAP it owns a child window inside
-//! Explorer's preview pane (`Alt+P`) and paints the cover image into
-//! it. The decoder pipeline (archive → first image → decode) is
-//! identical — only the rendering target changes.
+//! Explorer's preview pane (`Alt+P`). For an archive with several images
+//! it shows a list of them (`gallery`), filled in by a background thread
+//! (`loader`). For ebooks, single images and when the user prefers it,
+//! it paints just the cover, found by the same pipeline as the
+//! thumbnail (archive → first image → decode).
 //!
 //! Lifecycle as Explorer / `prevhost.exe` calls it:
 //!
@@ -27,7 +29,11 @@
 //! the decoder, GDI, or our own code can never escape into
 //! `prevhost.exe` and crash it.
 
+mod gallery;
+mod layout;
+mod loader;
 mod render;
+mod text;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -53,8 +59,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
 
-use crate::{alog, archive, decode, settings, stream::ComStreamReader};
+use crate::archive::Contents;
+use crate::settings::{CoverMode, PreviewLayout, Settings};
+use crate::{alog, archive, decode, limits, settings, stream::ComStreamReader};
 
+use gallery::Gallery;
+use loader::{Input, MarshalledStream};
 use render::CachedBitmap;
 
 // =============================================================================
@@ -135,6 +145,9 @@ pub struct ArcThumbPreviewHandler {
     /// Cached HBITMAP at the last drawn (width, height). Replaced on
     /// resize. Freed via `CachedBitmap::Drop`.
     pub(crate) cache: RefCell<Option<CachedBitmap>>,
+    /// The list of images, for an archive that has several. While it is
+    /// set, `source` and `cache` belong to the image opened from it.
+    gallery: RefCell<Option<Gallery>>,
 }
 
 // SAFETY: `#[implement]` requires `Send + Sync`, but the fields below are
@@ -308,24 +321,34 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             // when both have the same size.
             *self.source.borrow_mut() = None;
             *self.cache.borrow_mut() = None;
+            *self.gallery.borrow_mut() = None;
             let child = self.child_hwnd.get();
             if !child.is_invalid() {
+                gallery::update_scroll_bar(child, self);
                 unsafe {
                     let _ = InvalidateRect(Some(child), None, true);
                 }
             }
 
-            // 2. Reuse the existing decoder pipeline.
+            // 2. List every image, if that is what the user wants and
+            // the archive has several. Whatever goes wrong here, the
+            // cover may still be fine.
+            let settings = settings::current();
+            if settings.preview_layout != PreviewLayout::Cover {
+                match self.show_images(&stream, &settings) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => alog!("Preview: no list: {e}"),
+                }
+            }
+
+            // 3. Show the cover, picked and decoded like the thumbnail.
             let reader = ComStreamReader::new(stream);
-            let first = archive::decode_first_image(
-                reader,
-                &settings::current(),
-                decode::decode_with_limits,
-            )
-            .map_err(|e| {
-                alog!("Preview: no image: {e}");
-                windows::core::Error::from_hresult(E_FAIL)
-            })?;
+            let first = archive::decode_first_image(reader, &settings, decode::decode_with_limits)
+                .map_err(|e| {
+                    alog!("Preview: no image: {e}");
+                    windows::core::Error::from_hresult(E_FAIL)
+                })?;
             let (name, img) = (first.name, first.image);
             alog!(
                 "Preview: decoded {}x{} from {}",
@@ -335,11 +358,9 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             );
             *self.source.borrow_mut() = Some(img);
 
-            // 3. Create the child window if we don't have one yet.
+            // 4. Create the child window if we don't have one yet.
             // An existing one is reused and was invalidated above.
-            if child.is_invalid() {
-                self.create_child_window()?;
-            }
+            self.ensure_child_window()?;
             Ok(())
         })
     }
@@ -347,6 +368,8 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
     fn Unload(&self) -> Result<()> {
         // Unload must always succeed; swallow any internal failure.
         let _ = guard("Preview::Unload", || {
+            // First, so that the loader no longer knows the window.
+            *self.gallery.borrow_mut() = None;
             let hwnd = self.child_hwnd.replace(HWND::default());
             if !hwnd.is_invalid() {
                 unsafe {
@@ -383,7 +406,7 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
     }
 
     fn TranslateAccelerator(&self, _pmsg: *const MSG) -> Result<()> {
-        // We never intercept accelerators. S_FALSE = "not handled".
+        // Our keys arrive as WM_KEYDOWN. S_FALSE = "not handled".
         Err(windows::core::Error::from_hresult(S_FALSE))
     }
 }
@@ -393,6 +416,71 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
 // =============================================================================
 
 impl ArcThumbPreviewHandler_Impl {
+    /// Show all images of the archive in `stream`, or the only one it
+    /// has. Returns `false` if that is not possible and the cover should
+    /// be shown instead: for ebooks, and if none of the first images can
+    /// be decoded.
+    fn show_images(
+        &self,
+        stream: &IStream,
+        settings: &Settings,
+    ) -> std::result::Result<bool, Box<dyn std::error::Error>> {
+        // "Cover only" keeps stray images from becoming the thumbnail.
+        // In a list of the contents they are what the user asked for.
+        let mut settings = *settings;
+        if settings.cover_mode == CoverMode::Only {
+            settings.cover_mode = CoverMode::Prefer;
+        }
+        let reader = ComStreamReader::new(stream.clone());
+        let Some(mut contents) = Contents::open(reader, &settings)? else {
+            return Ok(false);
+        };
+        let total = contents.len();
+
+        // Decode the first image here, so that something is on screen
+        // from the start and Explorer is told if there is nothing.
+        let mut decode_at = |index: usize| {
+            let (name, bytes) = contents.read(index)?;
+            if total == 1 {
+                decode::decode_with_limits(&name, &bytes)
+            } else {
+                decode::decode_for_thumbnail(&name, &bytes, gallery::COVER_SIZE)
+            }
+        };
+        let first = (0..total.min(limits::MAX_DECODE_ATTEMPTS)).find_map(|index| {
+            decode_at(index)
+                .inspect_err(|e| alog!("Preview: image {index}: {e}"))
+                .ok()
+                .map(|image| (index, image))
+        });
+        let Some((first_index, first)) = first else {
+            return Ok(false);
+        };
+        alog!("Preview: {total} images");
+        if total == 1 {
+            *self.source.borrow_mut() = Some(first);
+            self.ensure_child_window()?;
+            return Ok(true);
+        }
+
+        let input = match contents.into_spool() {
+            Some(spool) => Input::Spool(spool),
+            None => Input::Stream(MarshalledStream::new(stream)?),
+        };
+        let window = self.ensure_child_window()?;
+        let gallery = Gallery::new(window, input, settings, total, first_index, &first);
+        *self.gallery.borrow_mut() = Some(gallery);
+        gallery::update_scroll_bar(window, self);
+        Ok(true)
+    }
+
+    fn ensure_child_window(&self) -> Result<HWND> {
+        if self.child_hwnd.get().is_invalid() {
+            self.create_child_window()?;
+        }
+        Ok(self.child_hwnd.get())
+    }
+
     fn create_child_window(&self) -> Result<()> {
         let parent = self.parent_hwnd.get();
         if parent.is_invalid() {

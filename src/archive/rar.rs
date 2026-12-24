@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,45 +11,63 @@ use std::time::{Duration, SystemTime};
 
 use unrar::Archive;
 
-use super::Offer;
+use super::{Deliver, Offer};
 use crate::limits;
 use crate::settings::Settings;
 
+/// A RAR archive copied to `%TEMP%`. Deleted on drop.
+pub struct Spool(PathBuf);
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Spool {
+    pub(super) fn new<R: Read>(mut reader: R) -> std::io::Result<Self> {
+        // Opportunistic cleanup of orphaned temp files from previous runs
+        // where Explorer may have crashed mid-extraction.
+        // Once per process is enough, and `%TEMP%` can hold thousands of files.
+        static CLEANUP: Once = Once::new();
+        CLEANUP.call_once(|| {
+            let max_age = Duration::from_secs(limits::TEMP_FILE_MAX_AGE_SECS);
+            sweep_temp_files(&std::env::temp_dir(), Some(max_age));
+        });
+
+        let spool = Self(make_temp_path("rar"));
+        let mut f = std::fs::File::create(&spool.0)?;
+        std::io::copy(&mut reader, &mut f)?;
+        f.flush()?;
+        Ok(spool)
+    }
+}
+
 pub(super) fn rar_offer_images<R: Read>(
-    mut reader: R,
+    reader: R,
     settings: &Settings,
     offer: Offer,
 ) -> Result<(), Box<dyn Error>> {
-    // Opportunistic cleanup of orphaned temp files from previous runs
-    // where Explorer may have crashed mid-extraction.
-    // Once per process is enough, and `%TEMP%` can hold thousands of files.
-    static CLEANUP: Once = Once::new();
-    CLEANUP.call_once(|| {
-        let max_age = Duration::from_secs(limits::TEMP_FILE_MAX_AGE_SECS);
-        sweep_temp_files(&std::env::temp_dir(), Some(max_age));
-    });
-
-    let temp_path = make_temp_path("rar");
-    // RAII: always delete the temp file when this function returns.
-    struct TempGuard(PathBuf);
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    let spool = Spool::new(reader)?;
+    let candidates = list_images(&spool, settings)?;
+    // Open again with read access and extract, normally just the first
+    // candidate.
+    for (index, name) in settings.rank_images(candidates) {
+        if offer(&name, read_entry(&spool, index)).is_break() {
+            break;
         }
     }
-    let _guard = TempGuard(temp_path.clone());
+    Ok(())
+}
 
-    // Spool the whole archive to disk.
-    {
-        let mut f = std::fs::File::create(&temp_path)?;
-        std::io::copy(&mut reader, &mut f)?;
-        f.flush()?;
-    }
-
-    // Pass 1: list entries, collect the images, each with its position
-    // in the archive.
+/// List the image entries within the size cap, each with its position in
+/// the archive.
+pub(super) fn list_images(
+    spool: &Spool,
+    settings: &Settings,
+) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
     let mut candidates: Vec<(usize, String)> = Vec::new();
-    for (index, entry) in Archive::new(&temp_path).open_for_listing()?.enumerate() {
+    for (index, entry) in Archive::new(&spool.0).open_for_listing()?.enumerate() {
         if index >= limits::MAX_ARCHIVE_ENTRIES {
             return Err(format!(
                 "archive has too many entries (> {} limit)",
@@ -68,40 +87,64 @@ pub(super) fn rar_offer_images<R: Read>(
             candidates.push((index, name));
         }
     }
-
-    // Pass 2: open again with read access and extract, normally just the
-    // first candidate.
-    for (index, name) in settings.rank_images(candidates) {
-        if offer(&name, read_entry(&temp_path, index)).is_break() {
-            break;
-        }
-    }
-    Ok(())
+    Ok(candidates)
 }
 
-/// Extract the entry at position `index` of the listing. Matching on
+/// Extract the entry at position `target` of the listing. Matching on
 /// position instead of on the name means a second entry with the same
 /// name can't stand in for the one that was picked.
-fn read_entry(path: &Path, index: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut archive = Archive::new(path).open_for_processing()?;
+fn read_entry(spool: &Spool, target: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut captured = None;
+    read_entries(spool, &|index| index == target, &mut |_, bytes| {
+        captured = Some(bytes);
+        ControlFlow::Break(())
+    })?;
+    captured.unwrap_or_else(|| Err("RAR target not found on second pass".into()))
+}
+
+/// Extract the entries whose position is `wanted`, in archive order,
+/// until `deliver` breaks. An entry that can't be extracted ends the
+/// pass, because unrar can't be continued after an error.
+pub(super) fn read_entries(
+    spool: &Spool,
+    wanted: &dyn Fn(usize) -> bool,
+    deliver: Deliver,
+) -> Result<(), Box<dyn Error>> {
+    let mut archive = Archive::new(&spool.0).open_for_processing()?;
     let mut position = 0;
     while let Some(header) = archive.read_header()? {
         // The listing leaves out the tail of a file that started in an
         // earlier volume, so it has no position to count.
         if !header.entry().is_split_before() {
-            if position == index {
+            let index = position;
+            position += 1;
+            if wanted(index) {
                 // Checked again because unrar buffers whatever size the
                 // header declares.
                 if header.entry().unpacked_size > limits::MAX_ENTRY_SIZE {
-                    return Err("RAR entry too large".into());
+                    if deliver(index, Err("RAR entry too large".into())).is_break() {
+                        return Ok(());
+                    }
+                } else {
+                    match header.read() {
+                        Ok((bytes, rest)) => {
+                            if deliver(index, Ok(bytes)).is_break() {
+                                return Ok(());
+                            }
+                            archive = rest;
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = deliver(index, Err(e.into()));
+                            return Ok(());
+                        }
+                    }
                 }
-                return Ok(header.read()?.0);
             }
-            position += 1;
         }
         archive = header.skip()?;
     }
-    Err("RAR target not found on second pass".into())
+    Ok(())
 }
 
 /// Build a unique-ish temp file path for spooling an archive.
@@ -175,7 +218,7 @@ fn is_older_than(entry: &std::fs::DirEntry, max_age: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{read_first_image, tests::make_tiny_png};
     use crate::settings::Settings;
     use std::io::Cursor;
@@ -218,7 +261,7 @@ mod tests {
     }
 
     /// Like `build_minimal_rar4`, for any number of files.
-    fn build_rar4(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_rar4(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
 
         // ---- Marker (7 bytes, identifies RAR4) ----

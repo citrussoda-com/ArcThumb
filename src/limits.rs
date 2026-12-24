@@ -86,6 +86,11 @@ pub const MAX_IMAGE_DIMENSION: u32 = 32_768;
 /// expands to gigabytes of pixel data).
 pub const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024; // 512 MiB
 
+/// Maximum number of images the preview pane lists for one archive.
+/// Each keeps a bitmap of about 300 KB for as long as the preview is
+/// open, so this bounds the list to roughly 100 MB.
+pub const MAX_PREVIEW_IMAGES: usize = 300;
+
 /// Orphaned temp files (left over from the RAR backend if Explorer
 /// was killed mid-extraction) older than this are deleted on a
 /// process's first RAR thumbnail request. Uninstalling deletes them

@@ -7,9 +7,10 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, COLOR_WINDOW, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    SRCCOPY, STRETCH_HALFTONE, SelectObject, SetStretchBltMode, StretchBlt,
+    BeginPaint, BitBlt, COLOR_WINDOW, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH, HDC, HGDIOBJ,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, STRETCH_HALFTONE, SelectObject, SetBrushOrgEx,
+    SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -21,7 +22,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::{bitmap, resize};
 
-use super::ArcThumbPreviewHandler;
+use super::layout::Rect;
+use super::{ArcThumbPreviewHandler, gallery};
 
 /// Owned HBITMAP wrapper that frees the GDI handle on Drop.
 ///
@@ -34,6 +36,68 @@ pub(crate) struct CachedBitmap {
     pub width: i32,
     pub height: i32,
     pub hbitmap: HBITMAP,
+}
+
+impl CachedBitmap {
+    /// Transparent parts get the window colour: the bitmap is drawn with
+    /// BitBlt, which ignores alpha.
+    pub fn new(mut image: image::RgbaImage) -> Option<Self> {
+        bitmap::flatten_onto(&mut image, system_window_rgb());
+        Some(Self {
+            width: image.width() as i32,
+            height: image.height() as i32,
+            hbitmap: bitmap::from_rgba(&image).ok()?,
+        })
+    }
+
+    pub(super) fn whole(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }
+    }
+
+    /// Draw the part `from` of the bitmap into `to`, scaled if the sizes
+    /// differ.
+    pub(super) fn draw(&self, hdc: HDC, to: Rect, from: Rect) {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(Some(hdc));
+            let old = SelectObject(mem_dc, HGDIOBJ(self.hbitmap.0));
+            if (to.w, to.h) == (from.w, from.h) {
+                let _ = BitBlt(
+                    hdc,
+                    to.x,
+                    to.y,
+                    to.w,
+                    to.h,
+                    Some(mem_dc),
+                    from.x,
+                    from.y,
+                    SRCCOPY,
+                );
+            } else {
+                let _ = SetStretchBltMode(hdc, STRETCH_HALFTONE);
+                let _ = SetBrushOrgEx(hdc, 0, 0, None);
+                let _ = StretchBlt(
+                    hdc,
+                    to.x,
+                    to.y,
+                    to.w,
+                    to.h,
+                    Some(mem_dc),
+                    from.x,
+                    from.y,
+                    from.w,
+                    from.h,
+                    SRCCOPY,
+                );
+            }
+            SelectObject(mem_dc, old);
+            let _ = DeleteDC(mem_dc);
+        }
+    }
 }
 
 impl Drop for CachedBitmap {
@@ -97,201 +161,200 @@ unsafe extern "system" fn preview_wnd_proc(
                 if !cs.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
-            WM_PAINT => {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ArcThumbPreviewHandler;
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    if !ptr.is_null() {
-                        paint(hwnd, &*ptr);
-                    } else {
-                        paint_empty(hwnd);
-                    }
-                }));
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == DEBOUNCE_TIMER_ID => {
+            WM_ERASEBKGND => return LRESULT(1), // we erase in WM_PAINT
+            WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER_ID);
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ArcThumbPreviewHandler;
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    if !ptr.is_null() && rebuild_cache(hwnd, &*ptr) {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ArcThumbPreviewHandler;
+        let handled = catch_unwind(AssertUnwindSafe(|| {
+            let this = ptr.as_ref();
+            match msg {
+                WM_PAINT => {
+                    paint(hwnd, this);
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wparam.0 == DEBOUNCE_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER_ID);
+                    if this.is_some_and(|this| rebuild_cache(hwnd, this)) {
                         // Draw through WM_PAINT. `BeginPaint` clips to the
                         // window's update region, which is empty while a
                         // timer message is handled, so painting from here
                         // would not reach the screen.
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
-                }));
-                LRESULT(0)
+                    Some(LRESULT(0))
+                }
+                _ => gallery::handle_message(hwnd, this?, msg, wparam, lparam),
             }
-            WM_ERASEBKGND => LRESULT(1), // we erase in WM_PAINT
-            WM_DESTROY => {
-                let _ = KillTimer(Some(hwnd), DEBOUNCE_TIMER_ID);
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }));
+        match handled {
+            Ok(Some(result)) => result,
+            Ok(None) => DefWindowProcW(hwnd, msg, wparam, lparam),
+            // Not passed on: for WM_PAINT that would only ask again.
+            Err(_) => LRESULT(0),
         }
     }
 }
 
 /// The system window-background colour as `[r, g, b]`.
-fn system_window_rgb() -> [u8; 3] {
+pub(super) fn system_window_rgb() -> [u8; 3] {
     // COLORREF is 0x00BBGGRR.
     let color = unsafe { GetSysColor(COLOR_WINDOW) };
     [color as u8, (color >> 8) as u8, (color >> 16) as u8]
 }
 
-/// Build a brush for the system window-background colour. Caller
-/// must `DeleteObject` it after use. We don't use the standard
-/// `(COLOR_WINDOW + 1)` HBRUSH trick because `CreateSolidBrush` is
-/// more obviously correct under windows-rs's typed-handle API.
-fn system_window_brush() -> HBRUSH {
-    let color = unsafe { GetSysColor(COLOR_WINDOW) };
-    unsafe { CreateSolidBrush(COLORREF(color)) }
+/// The client area of `hwnd`.
+pub(super) fn client_rect(hwnd: HWND) -> Rect {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    Rect {
+        x: 0,
+        y: 0,
+        w: client.right - client.left,
+        h: client.bottom - client.top,
+    }
 }
 
-/// Paint with no user state — clear to the system window colour.
-fn paint_empty(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let mut rc = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut rc) };
-    let brush = system_window_brush();
-    unsafe { FillRect(hdc, &rc, brush) };
-    unsafe {
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+/// Where the single image goes: the whole pane, or the part of it that
+/// the buttons of an opened list image leave.
+fn image_area(hwnd: HWND, this: &ArcThumbPreviewHandler) -> Rect {
+    let client = client_rect(hwnd);
+    match this.gallery.borrow().as_ref() {
+        Some(_) => gallery::single(hwnd, client).image,
+        None => client,
     }
-    let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
 /// Build a pixel-perfect bitmap of the source at the window's current
 /// size and store it in the cache. Returns `true` if the cache changed
 /// and the window has to be repainted.
 fn rebuild_cache(hwnd: HWND, this: &ArcThumbPreviewHandler) -> bool {
-    let mut client = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-
+    let area = image_area(hwnd, this);
     let source = this.source.borrow();
     let Some(img) = source.as_ref() else {
         return false;
     };
-    let (dest_w, dest_h, _, _) = fit_inside(
-        img.width(),
-        img.height(),
-        client.right - client.left,
-        client.bottom - client.top,
-    );
+    let (dest_w, dest_h, _, _) = fit_inside(img.width(), img.height(), area.w, area.h);
     if dest_w <= 0 || dest_h <= 0 {
         return false;
     }
 
-    let Ok(mut resized) = resize::exact(img, dest_w as u32, dest_h as u32) else {
+    let Ok(resized) = resize::exact(img, dest_w as u32, dest_h as u32) else {
         return false;
     };
-    // The cached bitmap is drawn with BitBlt, which ignores alpha, so
-    // bake the window colour in behind it.
-    if img.color().has_alpha() {
-        bitmap::flatten_onto(&mut resized, system_window_rgb());
-    }
-    let Ok(hbitmap) = bitmap::from_rgba(&resized) else {
+    let Some(cached) = CachedBitmap::new(resized) else {
         return false;
     };
-    *this.cache.borrow_mut() = Some(CachedBitmap {
-        width: dest_w,
-        height: dest_h,
-        hbitmap,
-    });
+    *this.cache.borrow_mut() = Some(cached);
     true
 }
 
-/// Paint the preview image: blit the cached bitmap if it matches the
-/// current size, otherwise stretch the stale one as a placeholder and
-/// schedule a debounced [`rebuild_cache`].
-fn paint(hwnd: HWND, this: &ArcThumbPreviewHandler) {
+/// Paint the window into a buffer first, so that nothing flickers while
+/// scrolling or resizing.
+fn paint(hwnd: HWND, this: Option<&ArcThumbPreviewHandler>) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-
-    let mut client = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut client) };
-    let cw = client.right - client.left;
-    let ch = client.bottom - client.top;
-
-    // Erase background.
-    let brush = system_window_brush();
-    unsafe { FillRect(hdc, &client, brush) };
+    let client = client_rect(hwnd);
     unsafe {
-        let _ = DeleteObject(HGDIOBJ(brush.0));
+        let buffer_dc = CreateCompatibleDC(Some(hdc));
+        let buffer = CreateCompatibleBitmap(hdc, client.w.max(1), client.h.max(1));
+        let old = SelectObject(buffer_dc, HGDIOBJ(buffer.0));
+
+        fill(buffer_dc, client, system_window_rgb());
+        // Caught here so that the buffer is freed and `EndPaint` runs:
+        // without it Windows would send WM_PAINT forever.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(this) = this {
+                paint_content(hwnd, buffer_dc, client, this);
+            }
+        }));
+
+        let _ = BitBlt(
+            hdc,
+            0,
+            0,
+            client.w,
+            client.h,
+            Some(buffer_dc),
+            0,
+            0,
+            SRCCOPY,
+        );
+        SelectObject(buffer_dc, old);
+        let _ = DeleteObject(HGDIOBJ(buffer.0));
+        let _ = DeleteDC(buffer_dc);
+        let _ = EndPaint(hwnd, &ps);
     }
+}
 
+fn paint_content(hwnd: HWND, hdc: HDC, client: Rect, this: &ArcThumbPreviewHandler) {
+    if let Some(gallery) = this.gallery.borrow().as_ref() {
+        gallery.paint(hwnd, hdc, client);
+        if !gallery.is_image_open() {
+            return;
+        }
+    }
+    paint_image(hwnd, hdc, this);
+}
+
+/// Paint the single image: blit the cached bitmap if it matches the
+/// current size, otherwise stretch the stale one as a placeholder and
+/// schedule a debounced [`rebuild_cache`].
+fn paint_image(hwnd: HWND, hdc: HDC, this: &ArcThumbPreviewHandler) {
+    let area = image_area(hwnd, this);
     let source = this.source.borrow();
-    if let Some(img) = source.as_ref() {
-        let (dest_w, dest_h, off_x, off_y) = fit_inside(img.width(), img.height(), cw, ch);
-        if dest_w > 0 && dest_h > 0 {
-            let cache = this.cache.borrow();
-            let size_matches = cache
-                .as_ref()
-                .is_some_and(|c| c.width == dest_w && c.height == dest_h);
-
-            if size_matches {
-                // Exact match — blit directly, no timer needed.
-                blit_cached(hdc, cache.as_ref().unwrap(), off_x, off_y);
-            } else {
-                // First paint or mid-drag — stretch the stale cache (if
-                // any) as a placeholder and schedule a debounced rebuild.
-                if let Some(c) = cache.as_ref() {
-                    stretch_cached(hdc, c, off_x, off_y, dest_w, dest_h);
-                }
-                unsafe {
-                    let _ = SetTimer(Some(hwnd), DEBOUNCE_TIMER_ID, DEBOUNCE_DELAY_MS, None);
-                }
+    let Some(img) = source.as_ref() else {
+        return;
+    };
+    let (dest_w, dest_h, off_x, off_y) = fit_inside(img.width(), img.height(), area.w, area.h);
+    if dest_w <= 0 || dest_h <= 0 {
+        return;
+    }
+    let dest = Rect {
+        x: area.x + off_x,
+        y: area.y + off_y,
+        w: dest_w,
+        h: dest_h,
+    };
+    let cache = this.cache.borrow();
+    match cache.as_ref() {
+        // Exact match: no timer needed.
+        Some(c) if c.width == dest_w && c.height == dest_h => c.draw(hdc, dest, c.whole()),
+        // First paint or mid-drag: stretch the stale cache (if any) as a
+        // placeholder and schedule a debounced rebuild.
+        stale => {
+            if let Some(c) = stale {
+                c.draw(hdc, dest, c.whole());
+            }
+            unsafe {
+                let _ = SetTimer(Some(hwnd), DEBOUNCE_TIMER_ID, DEBOUNCE_DELAY_MS, None);
             }
         }
     }
-
-    let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
-/// BitBlt a cached bitmap at its native size.
-fn blit_cached(hdc: windows::Win32::Graphics::Gdi::HDC, c: &CachedBitmap, x: i32, y: i32) {
+/// Fill `area` with a colour.
+pub(super) fn fill(hdc: HDC, area: Rect, [r, g, b]: [u8; 3]) {
     unsafe {
-        let mem_dc = CreateCompatibleDC(Some(hdc));
-        let old = SelectObject(mem_dc, HGDIOBJ(c.hbitmap.0));
-        let _ = BitBlt(hdc, x, y, c.width, c.height, Some(mem_dc), 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old);
-        let _ = DeleteDC(mem_dc);
+        let brush = CreateSolidBrush(COLORREF(u32::from_le_bytes([r, g, b, 0])));
+        FillRect(hdc, &to_win32(area), brush);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
     }
 }
 
-/// StretchBlt a cached bitmap to a different size (fast placeholder
-/// during drag-resize).
-fn stretch_cached(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
-    c: &CachedBitmap,
-    x: i32,
-    y: i32,
-    dest_w: i32,
-    dest_h: i32,
-) {
-    unsafe {
-        let mem_dc = CreateCompatibleDC(Some(hdc));
-        let old = SelectObject(mem_dc, HGDIOBJ(c.hbitmap.0));
-        let _ = SetStretchBltMode(hdc, STRETCH_HALFTONE);
-        let _ = StretchBlt(
-            hdc,
-            x,
-            y,
-            dest_w,
-            dest_h,
-            Some(mem_dc),
-            0,
-            0,
-            c.width,
-            c.height,
-            SRCCOPY,
-        );
-        SelectObject(mem_dc, old);
-        let _ = DeleteDC(mem_dc);
+pub(super) fn to_win32(r: Rect) -> RECT {
+    RECT {
+        left: r.x,
+        top: r.y,
+        right: r.x + r.w,
+        bottom: r.y + r.h,
     }
 }
 

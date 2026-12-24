@@ -45,15 +45,14 @@ fn try_extract_fb2_from_zip<R: Read + Seek>(
     ebook::fb2::try_extract_cover(&bytes)
 }
 
-pub(super) fn zip_offer_images<R: Read + Seek>(
+/// Read the central directory of the ZIP in `reader`.
+pub(super) fn open<R: Read + Seek>(
     mut reader: R,
-    settings: &Settings,
-    offer: Offer,
-) -> Result<ContentKind, Box<dyn Error>> {
+) -> Result<zip::ZipArchive<BufReader<R>>, Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
     // Buffered because parsing the central directory takes a couple of
     // tiny reads per entry, and each one is a COM call on the stream.
-    let mut archive = zip::ZipArchive::new(BufReader::new(reader))?;
+    let archive = zip::ZipArchive::new(BufReader::new(reader))?;
 
     // Entry-count guard. `ZipArchive::new` has already populated its
     // internal list from the central directory, so a hostile archive
@@ -68,6 +67,39 @@ pub(super) fn zip_offer_images<R: Read + Seek>(
         )
         .into());
     }
+    Ok(archive)
+}
+
+/// Is this ZIP an EPUB, or an FB2 book in a ZIP?
+pub(super) fn is_ebook<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> bool {
+    ebook::epub::is_epub(archive) || try_extract_fb2_from_zip(archive).is_some()
+}
+
+/// Index and name of every image entry.
+///
+/// Goes by the names alone: they are already in memory, while looking at
+/// an entry costs a seek and a read for its local header. Images are read
+/// back by index, never by name: when an entry name isn't valid UTF-8 and
+/// the EFS flag is clear (legacy codepage names written by some Windows
+/// ZIP tools), the decoded name is a CP437 transcription whose bytes no
+/// longer match the raw central-directory key that `by_name` looks up, so
+/// a name round-trip would silently miss the entry. See issue #44.
+pub(super) fn list_images<R: Read + Seek>(
+    archive: &zip::ZipArchive<R>,
+    settings: &Settings,
+) -> Vec<(usize, String)> {
+    (0..archive.len())
+        .filter_map(|i| Some((i, entry_name(archive, i)?)))
+        .filter(|(_, name)| settings.accepts_image_ext(name))
+        .collect()
+}
+
+pub(super) fn zip_offer_images<R: Read + Seek>(
+    reader: R,
+    settings: &Settings,
+    offer: Offer,
+) -> Result<ContentKind, Box<dyn Error>> {
+    let mut archive = open(reader)?;
 
     // EPUB fast path: if the archive carries `META-INF/container.xml`,
     // we can pull the cover from the OPF metadata directly. On any
@@ -98,21 +130,9 @@ pub(super) fn zip_offer_images<R: Read + Seek>(
         return Ok(ContentKind::Fb2);
     }
 
-    // Collect the image candidates by name alone: the names are already
-    // in memory, while looking at an entry costs a seek and a read for
-    // its local header. Each candidate carries its entry index so the
-    // chosen image is read back by index, never by name: when an entry
-    // name isn't valid UTF-8 and the EFS flag is clear (legacy codepage
-    // names written by some Windows ZIP tools), the decoded name is a
-    // CP437 transcription whose bytes no longer match the raw
-    // central-directory key that `by_name` looks up, so a name
-    // round-trip would silently miss the entry. See issue #44.
-    let candidates: Vec<(usize, String)> = (0..archive.len())
-        .filter_map(|i| Some((i, entry_name(&archive, i)?)))
-        .filter(|(_, name)| settings.accepts_image_ext(name))
-        // Already offered, and it could not be decoded.
-        .filter(|(_, name)| declared_cover.as_ref() != Some(name))
-        .collect();
+    let mut candidates = list_images(&archive, settings);
+    // Already offered, and it could not be decoded.
+    candidates.retain(|(_, name)| declared_cover.as_ref() != Some(name));
 
     for (index, name) in settings.rank_images(candidates) {
         // Entries that can't be used (oversized, encrypted, unsupported
@@ -132,15 +152,17 @@ pub(super) fn zip_offer_images<R: Read + Seek>(
     })
 }
 
-/// Extract the entry at `index`. The size it declares was checked by
-/// [`is_usable_entry`], but the decompressor is not bound by it, so cap
-/// what we actually read.
-fn read_entry<R: Read + Seek>(
+/// Extract the entry at `index`. The decompressor is not bound by the
+/// size the entry declares, so cap what we actually read as well.
+pub(super) fn read_entry<R: Read + Seek>(
     archive: &mut zip::ZipArchive<R>,
     index: usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let file = archive.by_index(index)?;
     let size = file.size();
+    if size > limits::MAX_ENTRY_SIZE {
+        return Err("ZIP entry too large".into());
+    }
     Ok(limits::read_capped(file, size, limits::MAX_ENTRY_SIZE)?)
 }
 

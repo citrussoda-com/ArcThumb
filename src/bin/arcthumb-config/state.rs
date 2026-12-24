@@ -6,7 +6,7 @@ use std::path::Path;
 
 use arcthumb::elevation;
 use arcthumb::registry::{self, Scope};
-use arcthumb::settings::{CoverMode, SUPPORTED_IMAGE_EXTS, Settings};
+use arcthumb::settings::{CoverMode, PreviewLayout, SUPPORTED_IMAGE_EXTS, Settings};
 
 use crate::dll_path;
 
@@ -135,6 +135,26 @@ pub fn cover_mode_from_index(index: i32) -> CoverMode {
         1 => CoverMode::Only,
         2 => CoverMode::Ignore,
         _ => CoverMode::Prefer,
+    }
+}
+
+/// Map a [`PreviewLayout`] to its position in the preview dropdown.
+/// Explicit for the same reason as [`cover_mode_to_index`].
+pub fn preview_layout_to_index(layout: PreviewLayout) -> i32 {
+    match layout {
+        PreviewLayout::CoverAndGrid => 0,
+        PreviewLayout::Grid => 1,
+        PreviewLayout::Cover => 2,
+    }
+}
+
+/// Inverse of [`preview_layout_to_index`]. Any out-of-range index falls
+/// back to the default ([`PreviewLayout::Grid`]).
+pub fn preview_layout_from_index(index: i32) -> PreviewLayout {
+    match index {
+        0 => PreviewLayout::CoverAndGrid,
+        2 => PreviewLayout::Cover,
+        _ => PreviewLayout::Grid,
     }
 }
 
