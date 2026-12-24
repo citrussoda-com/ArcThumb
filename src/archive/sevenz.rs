@@ -5,29 +5,28 @@
 //! `default-features = false` drops the encoder, AES and the
 //! path-based convenience helpers, none of which the DLL needs.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 
-use super::Offer;
+use super::{Deliver, Offer};
 use crate::limits;
 use crate::settings::Settings;
 
-pub(super) fn sevenz_offer_images<R: Read + Seek>(
-    mut reader: R,
-    settings: &Settings,
-    offer: Offer,
-) -> Result<(), Box<dyn Error>> {
+/// Read the metadata of the 7z archive in `reader`.
+pub(super) fn open<R: Read + Seek>(reader: &mut R) -> Result<Archive, Box<dyn Error>> {
     let size = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
-    check_start_header(&mut reader, size)?;
+    check_start_header(reader, size)?;
     reader.seek(SeekFrom::Start(0))?;
 
     // Encrypted archives are unsupported (README), so the password is
     // always empty. `Archive::read` seeks to the end itself to learn
     // the file size, so there is no size argument any more.
-    let archive = Archive::read(&mut reader, &Password::empty())?;
+    let archive = Archive::read(reader, &Password::empty())?;
 
     let entry_count = archive.files.len();
     if entry_count > limits::MAX_ARCHIVE_ENTRIES {
@@ -37,13 +36,16 @@ pub(super) fn sevenz_offer_images<R: Read + Seek>(
         )
         .into());
     }
+    Ok(archive)
+}
 
-    // The 7z metadata lives in the footer, which `Archive::read` has
-    // already parsed — so we can list all entry names without reading
-    // any compressed data. Candidates carry their file index so the
-    // extraction below matches on it instead of on the name, which
-    // need not be unique.
-    let candidates: Vec<(usize, String)> = archive
+/// Index and name of every image entry within the size cap.
+///
+/// The 7z metadata lives in the footer, which `Archive::read` has already
+/// parsed, so this reads no compressed data. Images are extracted by
+/// index and not by name, because names need not be unique.
+pub(super) fn list_images(archive: &Archive, settings: &Settings) -> Vec<(usize, String)> {
+    archive
         .files
         .iter()
         .enumerate()
@@ -53,7 +55,16 @@ pub(super) fn sevenz_offer_images<R: Read + Seek>(
                 && f.size() <= limits::MAX_ENTRY_SIZE
         })
         .map(|(i, f)| (i, f.name().to_string()))
-        .collect();
+        .collect()
+}
+
+pub(super) fn sevenz_offer_images<R: Read + Seek>(
+    mut reader: R,
+    settings: &Settings,
+    offer: Offer,
+) -> Result<(), Box<dyn Error>> {
+    let archive = open(&mut reader)?;
+    let candidates = list_images(&archive, settings);
     for (index, name) in settings.rank_images(candidates) {
         if offer(&name, read_entry(&mut reader, &archive, index)).is_break() {
             break;
@@ -68,54 +79,90 @@ fn read_entry<R: Read + Seek>(
     archive: &Archive,
     target_index: usize,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
-    // Open only the block that holds the target. Entries
-    // sharing a block come out of one decompression stream in order,
-    // and sevenz-rust2 does not skip the ones the callback leaves
-    // unread, so everything in front of the target has to be drained
-    // or the target's reader starts at the wrong offset.
-    let block_index = archive
-        .stream_map
-        .file_block_index
-        .get(target_index)
-        .copied()
-        .flatten()
-        .ok_or("7z entry has no data stream")?;
-    let mut file_index = archive.stream_map.block_first_file_index[block_index];
-    let mut skipped: u64 = 0;
-    let mut captured: Option<Vec<u8>> = None;
+    let mut captured = None;
+    read_entries(
+        reader,
+        archive,
+        &|index| index == target_index,
+        &mut |_, bytes| {
+            captured = Some(bytes);
+            ControlFlow::Break(())
+        },
+    )?;
+    captured.unwrap_or_else(|| Err("7z entry found in metadata but not in stream".into()))
+}
+
+/// Extract the entries whose index is `wanted`, in archive order, until
+/// `deliver` breaks.
+///
+/// Opens only the blocks that hold a wanted entry. Entries sharing a
+/// block come out of one decompression stream in order, and sevenz-rust2
+/// does not skip the ones the callback leaves unread, so everything in
+/// front of a wanted one has to be drained or its reader starts at the
+/// wrong offset.
+///
+/// A block that can't be decoded doesn't keep the others from being
+/// tried; the first such error is returned at the end.
+pub(super) fn read_entries<R: Read + Seek>(
+    reader: &mut R,
+    archive: &Archive,
+    wanted: &dyn Fn(usize) -> bool,
+    deliver: Deliver,
+) -> Result<(), Box<dyn Error>> {
     // One decoder thread. Multi-threading only kicks in for LZMA2
     // streams encoded with MT support, and inside Explorer a thread
     // pool per thumbnail is not worth it for a single entry.
     const DECODE_THREADS: u32 = 1;
-    BlockDecoder::new(
-        DECODE_THREADS,
-        block_index,
-        archive,
-        &Password::empty(),
-        reader,
-    )
-    .for_each_entries(&mut |entry, r| {
-        let current = file_index;
-        file_index += 1;
-        if current == target_index {
-            captured = Some(limits::read_capped(
-                r,
-                entry.size(),
-                limits::MAX_ENTRY_SIZE,
-            )?);
-            return Ok(false); // stop iteration
-        }
-        skipped = skipped.saturating_add(entry.size());
-        if skipped > limits::MAX_SOLID_SKIP {
-            return Err(sevenz_rust2::Error::Other(
-                "too much data ahead of the image in a solid 7z block".into(),
-            ));
-        }
-        std::io::copy(r, &mut std::io::sink())?;
-        Ok(true)
-    })?;
 
-    captured.ok_or_else(|| "7z entry found in metadata but not in stream".into())
+    // How many wanted entries each block holds. Entries without data
+    // (empty files) belong to no block.
+    let mut blocks: BTreeMap<usize, usize> = BTreeMap::new();
+    for (index, block) in archive.stream_map.file_block_index.iter().enumerate() {
+        if let Some(block) = block
+            && wanted(index)
+        {
+            *blocks.entry(*block).or_default() += 1;
+        }
+    }
+
+    let mut first_error: Option<Box<dyn Error>> = None;
+    let mut stopped = false;
+    for (block_index, mut left) in blocks {
+        let mut file_index = archive.stream_map.block_first_file_index[block_index];
+        let mut skipped: u64 = 0;
+        let outcome = BlockDecoder::new(
+            DECODE_THREADS,
+            block_index,
+            archive,
+            &Password::empty(),
+            reader,
+        )
+        .for_each_entries(&mut |entry, r| {
+            let current = file_index;
+            file_index += 1;
+            if wanted(current) {
+                let bytes = limits::read_capped(r, entry.size(), limits::MAX_ENTRY_SIZE)?;
+                left -= 1;
+                stopped = deliver(current, Ok(bytes)).is_break();
+                return Ok(!stopped && left > 0);
+            }
+            skipped = skipped.saturating_add(entry.size());
+            if skipped > limits::MAX_SOLID_SKIP {
+                return Err(sevenz_rust2::Error::Other(
+                    "too much data ahead of the image in a solid 7z block".into(),
+                ));
+            }
+            std::io::copy(r, &mut std::io::sink())?;
+            Ok(true)
+        });
+        if stopped {
+            return Ok(());
+        }
+        if let Err(e) = outcome {
+            first_error.get_or_insert(e.into());
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Reject a signature header whose "next header" lies outside the file

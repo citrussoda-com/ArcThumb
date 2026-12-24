@@ -115,7 +115,7 @@ export component MainWindow inherits Window {
     preferred-width: 520px;
     // Sized for the tallest tab (Display). The TabWidget gives every
     // tab the same area, so switching tabs never resizes the window.
-    preferred-height: 540px;
+    preferred-height: 610px;
     min-width: 500px;
     min-height: 300px;
 
@@ -145,6 +145,11 @@ export component MainWindow inherits Window {
     // Rust side (`state::cover_mode_{to,from}_index`).
     in-out property <int> cover_mode;
     in-out property <bool> enable_preview;
+    // What the preview pane shows, as an index into the dropdown:
+    // 0 = cover and small list, 1 = list, 2 = cover only. Mapped to
+    // `PreviewLayout` on the Rust side
+    // (`state::preview_layout_{to,from}_index`).
+    in-out property <int> preview_layout: 1;
     in-out property <bool> overlay_border;
     in-out property <bool> overlay_label;
     // Entries of the language dropdown: `Texts.language_auto` first,
@@ -356,10 +361,25 @@ export component MainWindow inherits Window {
                     GroupBox {
                         vertical-stretch: 0;
                         title: @tr("Preview pane");
-                        CheckBox {
-                            vertical-stretch: 0;
-                            text: @tr("Enable preview pane (Alt+P)");
-                            checked <=> root.enable_preview;
+                        VerticalLayout {
+                            spacing: 6px;
+                            CheckBox {
+                                vertical-stretch: 0;
+                                text: @tr("Enable preview pane (Alt+P)");
+                                checked <=> root.enable_preview;
+                            }
+                            ComboBox {
+                                vertical-stretch: 0;
+                                enabled: root.enable_preview;
+                                model: [
+                                    @tr("Cover and a small list of images"),
+                                    @tr("List of images"),
+                                    @tr("Cover only"),
+                                ];
+                                // Two-way (`<=>`) is required — see the sort
+                                // ComboBox for why a one-way binding breaks.
+                                current-index <=> root.preview_layout;
+                            }
                         }
                     }
 
@@ -563,6 +583,7 @@ export component MainWindowPreview inherits MainWindow {
         { name: ".7z",   enabled: true  },
         { name: ".cb7",  enabled: false },
         { name: ".tar",  enabled: false },
+        { name: ".cbt",  enabled: false },
         { name: ".epub", enabled: true  },
         { name: ".fb2",  enabled: false },
         { name: ".mobi", enabled: false },
@@ -576,6 +597,7 @@ export component MainWindowPreview inherits MainWindow {
         { name: ".cbr",  enabled: true  },
         { name: ".7z",   enabled: true  },
         { name: ".cb7",  enabled: true  },
+        { name: ".tar",  enabled: true  },
         { name: ".cbt",  enabled: true  },
         { name: ".epub", enabled: true  },
         { name: ".fb2",  enabled: true  },

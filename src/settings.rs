@@ -14,6 +14,7 @@
 //!     OverlayBorder     REG_DWORD 0 | 1
 //!     OverlayLabel      REG_DWORD 0 | 1
 //!     OverlayDisabledExts REG_SZ  ".mobi,.azw" (comma-separated)
+//!     PreviewLayout     REG_SZ    "grid" | "cover-grid" | "cover"
 //! ```
 //!
 //! `DisabledImageExts` lists the extensions the user turned *off*, by
@@ -110,6 +111,40 @@ impl CoverMode {
             Self::Ignore => "ignore",
             Self::Prefer => "prefer",
             Self::Only => "only",
+        }
+    }
+}
+
+/// What the preview pane shows for an archive with several images.
+/// Ebooks and archives with a single image always show just that image.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewLayout {
+    /// Every image, in a scrolling grid. The default: a cover alone
+    /// doesn't always tell what an archive holds.
+    #[default]
+    Grid,
+    /// The cover across the pane, the other images in a grid below it.
+    CoverAndGrid,
+    /// The same image as the thumbnail, nothing else.
+    Cover,
+}
+
+impl PreviewLayout {
+    fn from_registry_value(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "grid" => Some(Self::Grid),
+            "cover-grid" => Some(Self::CoverAndGrid),
+            "cover" => Some(Self::Cover),
+            _ => None,
+        }
+    }
+
+    /// Canonical registry string form. Paired with `from_registry_value`.
+    pub fn as_registry_value(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::CoverAndGrid => "cover-grid",
+            Self::Cover => "cover",
         }
     }
 }
@@ -287,6 +322,8 @@ pub struct Settings {
     /// nothing on by itself. All set by default. In-memory
     /// representation only; the registry stores names.
     pub overlay_exts_mask: u32,
+    /// What the preview pane shows. See [`PreviewLayout`].
+    pub preview_layout: PreviewLayout,
 }
 
 impl Default for Settings {
@@ -298,6 +335,7 @@ impl Default for Settings {
             overlay_border: false,
             overlay_label: false,
             overlay_exts_mask: default_overlay_exts_mask(),
+            preview_layout: PreviewLayout::Grid,
         }
     }
 }
@@ -358,6 +396,11 @@ impl Settings {
         }
         if let Ok(s) = key.get_value::<String, _>(OVERLAY_DISABLED_EXTS_VALUE) {
             out.overlay_exts_mask = mask_from_disabled_names(EXTENSIONS, &s);
+        }
+        if let Ok(s) = key.get_value::<String, _>("PreviewLayout")
+            && let Some(layout) = PreviewLayout::from_registry_value(&s)
+        {
+            out.preview_layout = layout;
         }
         out
     }
@@ -447,6 +490,7 @@ impl Settings {
         key.set_value("OverlayLabel", &label)?;
         let overlay_off = disabled_names_from_mask(EXTENSIONS, self.overlay_exts_mask);
         key.set_value(OVERLAY_DISABLED_EXTS_VALUE, &overlay_off)?;
+        key.set_value("PreviewLayout", &self.preview_layout.as_registry_value())?;
         Ok(())
     }
 }
@@ -976,11 +1020,13 @@ mod tests {
             overlay_border: true,
             overlay_label: true,
             overlay_exts_mask: overlay_mask_without(&[".mobi", ".azw"]),
+            preview_layout: PreviewLayout::CoverAndGrid,
         };
         original
             .save_to_subkey(scratch.path())
             .expect("save to scratch subkey");
         let loaded = Settings::load_from_subkey(scratch.path());
+        assert_eq!(loaded.preview_layout, PreviewLayout::CoverAndGrid);
         // Save records the cleared bits by name, so only bits inside
         // the supported range can come back.
         let expected_mask = 0b1010_1010 & default_enabled_image_exts_mask();
@@ -994,6 +1040,20 @@ mod tests {
             overlay_mask_without(&[".mobi", ".azw"]),
             "overlay extension choices round-trip"
         );
+    }
+
+    #[test]
+    fn preview_layout_registry_values_round_trip() {
+        for layout in [
+            PreviewLayout::Grid,
+            PreviewLayout::CoverAndGrid,
+            PreviewLayout::Cover,
+        ] {
+            let value = layout.as_registry_value();
+            assert_eq!(PreviewLayout::from_registry_value(value), Some(layout));
+        }
+        assert_eq!(PreviewLayout::from_registry_value("mosaic"), None);
+        assert_eq!(Settings::default().preview_layout, PreviewLayout::Grid);
     }
 
     /// Helper: the overlay mask with exactly `exts` turned off.
@@ -1075,7 +1135,7 @@ mod tests {
         assert!(s.overlay_allowed_for(".azw"));
         assert!(s.overlay_allowed_for(".zip"));
         // No toggle exists for an extension ArcThumb does not register.
-        assert!(s.overlay_allowed_for(".tar"));
+        assert!(s.overlay_allowed_for(".pdf"));
     }
 
     #[test]

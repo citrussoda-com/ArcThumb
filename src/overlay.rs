@@ -123,7 +123,7 @@ fn ext_label(file_ext: Option<&str>, allowed: &[&str], default: &str) -> String 
 /// an overlay off is the one named after the label it would have
 /// shown. When the host gave us no file name, the container's generic
 /// extension stands in: a nameless ZIP answers to `.zip`, a nameless
-/// MOBI-family book to `.mobi`. TAR has only `.cbt` registered.
+/// MOBI-family book to `.mobi`.
 fn toggle_ext(kind: ContentKind, file_ext: Option<&str>) -> &'static str {
     match kind {
         ContentKind::Epub => ".epub",
@@ -145,7 +145,10 @@ fn toggle_ext(kind: ContentKind, file_ext: Option<&str>) -> &'static str {
             Some("cbr") => ".cbr",
             _ => ".rar",
         },
-        ContentKind::Tar => ".cbt",
+        ContentKind::Tar => match file_ext {
+            Some("cbt") => ".cbt",
+            _ => ".tar",
+        },
     }
 }
 
@@ -393,6 +396,7 @@ mod tests {
         assert_eq!(text_of(label_for(ContentKind::Rar, Some("cbr"))), "CBR");
         assert_eq!(text_of(label_for(ContentKind::SevenZ, Some("cb7"))), "CB7");
         assert_eq!(text_of(label_for(ContentKind::Tar, Some("cbt"))), "CBT");
+        assert_eq!(text_of(label_for(ContentKind::Tar, Some("tar"))), "TAR");
     }
 
     #[test]
@@ -558,6 +562,7 @@ mod tests {
             Some("cbr"),
             Some("7z"),
             Some("cb7"),
+            Some("tar"),
             Some("cbt"),
             Some("epub"),
             Some("fb2"),
@@ -580,8 +585,6 @@ mod tests {
     #[test]
     fn toggle_ext_matches_the_label() {
         // Whatever the label says, the same-named checkbox governs it.
-        // TAR is the exception: its label reads "TAR" without a name
-        // but only `.cbt` is registered.
         let cases: &[(ContentKind, Option<&str>)] = &[
             (ContentKind::Zip, Some("cbz")),
             (ContentKind::Zip, Some("zip")),
@@ -592,6 +595,8 @@ mod tests {
             (ContentKind::Rar, Some("cbr")),
             (ContentKind::Rar, None),
             (ContentKind::Tar, Some("cbt")),
+            (ContentKind::Tar, Some("tar")),
+            (ContentKind::Tar, None),
             (ContentKind::Epub, Some("epub")),
             (ContentKind::Fb2, Some("zip")),
             (ContentKind::Mobi, None),
@@ -607,7 +612,6 @@ mod tests {
                 "{kind:?}/{ext:?}"
             );
         }
-        assert_eq!(toggle_ext(ContentKind::Tar, None), ".cbt");
     }
 
     #[test]

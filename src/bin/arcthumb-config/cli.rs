@@ -620,6 +620,8 @@ mod tests {
 
         let calls = ops.calls.borrow();
         assert!(!calls.contains(&"register_extension:user:.cbz".to_string()));
+        // Added after the frozen list, so it was never switched off.
+        assert!(calls.contains(&"register_extension:user:.tar".to_string()));
         assert!(calls.contains(&"record_known_extensions:user".to_string()));
     }
 

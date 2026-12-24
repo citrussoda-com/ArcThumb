@@ -256,6 +256,9 @@ fn push_model(window: &MainWindow, model: &UiModel) {
     });
     window.set_cover_mode(state::cover_mode_to_index(model.settings.cover_mode));
     window.set_enable_preview(model.preview_enabled);
+    window.set_preview_layout(state::preview_layout_to_index(
+        model.settings.preview_layout,
+    ));
     window.set_overlay_border(model.settings.overlay_border);
     window.set_overlay_label(model.settings.overlay_label);
 }
@@ -278,6 +281,7 @@ fn collect_from_ui(
         overlay_border: window.get_overlay_border(),
         overlay_label: window.get_overlay_label(),
         overlay_exts_mask: state::overlay_ext_vec_to_mask(&lists.overlay.enabled_vec()),
+        preview_layout: state::preview_layout_from_index(window.get_preview_layout()),
     };
     (settings, ext_enabled, window.get_enable_preview())
 }
@@ -444,7 +448,7 @@ mod tests {
     //! default parallel test runner.
 
     use super::*;
-    use arcthumb::settings::{CoverMode, SortOrder};
+    use arcthumb::settings::{CoverMode, PreviewLayout, SortOrder};
     use slint::Model;
 
     fn baseline_model() -> UiModel {
@@ -452,7 +456,7 @@ mod tests {
         // A non-trivial subset so a flipped index is detectable.
         ext[0] = true; // .zip
         ext[2] = true; // .rar
-        ext[7] = true; // .epub
+        ext[8] = true; // .epub
         let settings = Settings::default();
         UiModel {
             image_ext_enabled: state::image_ext_mask_to_vec(settings.enabled_image_exts_mask),
@@ -576,6 +580,34 @@ mod tests {
             assert!(!preview);
         }
 
+        // ---- preview dropdown round-trips every PreviewLayout ------
+        {
+            for layout in [
+                PreviewLayout::Grid,
+                PreviewLayout::CoverAndGrid,
+                PreviewLayout::Cover,
+            ] {
+                let window = MainWindow::new().expect("create MainWindow");
+                let settings = Settings {
+                    preview_layout: layout,
+                    ..Settings::default()
+                };
+                let model = UiModel {
+                    image_ext_enabled: state::image_ext_mask_to_vec(
+                        settings.enabled_image_exts_mask,
+                    ),
+                    settings,
+                    scope: arcthumb::registry::Scope::PerUser,
+                    ext_enabled: [true; EXT_COUNT],
+                    preview_enabled: true,
+                };
+                let lists = ExtensionLists::from_model(&model);
+                push_model(&window, &model);
+                let (collected, _, _) = collect_from_ui(&window, &lists);
+                assert_eq!(collected.preview_layout, layout);
+            }
+        }
+
         // ---- cover_mode dropdown round-trips every CoverMode -------
         {
             for mode in [CoverMode::Prefer, CoverMode::Only, CoverMode::Ignore] {
@@ -658,13 +690,13 @@ mod tests {
             window.set_image_extensions(lists.image.as_model());
             push_model(&window, &model);
             lists.archive.toggle(5); // .cb7
-            lists.archive.toggle(11); // .azw3
+            lists.archive.toggle(12); // .azw3
 
             let (_, ext, _) = collect_from_ui(&window, &lists);
             assert!(ext[5], ".cb7 should be on (index 5)");
-            assert!(ext[11], ".azw3 should be on (index 11)");
+            assert!(ext[12], ".azw3 should be on (index 12)");
             for (i, on) in ext.iter().enumerate() {
-                if i != 5 && i != 11 {
+                if i != 5 && i != 12 {
                     assert!(!on, "index {i} should be off");
                 }
             }
