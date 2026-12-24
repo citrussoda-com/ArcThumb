@@ -469,7 +469,7 @@ mod tests {
         let model = baseline_model();
         let mut new_ext = [false; EXT_COUNT];
         new_ext[3] = true; // .cbr
-        new_ext[7] = true; // .epub
+        new_ext[8] = true; // .epub
         let plan = compute_apply_plan(&model, model.settings, new_ext, false);
         // Baseline had .zip and .cbz on; turning everything except
         // .cbr and .epub off, then turning those two on, should emit
@@ -481,7 +481,7 @@ mod tests {
                 ApplyAction::UnregisterExtension(registry::EXTENSIONS[0]),
                 ApplyAction::UnregisterExtension(registry::EXTENSIONS[1]),
                 ApplyAction::RegisterExtension(registry::EXTENSIONS[3]),
-                ApplyAction::RegisterExtension(registry::EXTENSIONS[7]),
+                ApplyAction::RegisterExtension(registry::EXTENSIONS[8]),
             ]
         );
     }
@@ -511,7 +511,7 @@ mod tests {
         };
         let mut new_ext = model.ext_enabled;
         new_ext[0] = false; // disable .zip
-        new_ext[7] = true; // enable .epub
+        new_ext[8] = true; // enable .epub
         let plan = compute_apply_plan(&model, new_settings, new_ext, true);
 
         assert_eq!(plan.len(), 4);
@@ -524,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             plan[2],
-            ApplyAction::RegisterExtension(registry::EXTENSIONS[7])
+            ApplyAction::RegisterExtension(registry::EXTENSIONS[8])
         );
         // Preview last.
         assert_eq!(plan[3], ApplyAction::EnablePreview);

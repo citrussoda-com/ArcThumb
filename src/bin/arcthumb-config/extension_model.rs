@@ -154,12 +154,12 @@ mod tests {
     use super::*;
 
     fn baseline_enabled() -> Vec<bool> {
-        // 12 entries (matching registry::EXTENSIONS), with a
+        // One entry per registry::EXTENSIONS item, with a
         // recognisable pattern so flipped indices are detectable.
         let mut v = vec![false; registry::EXTENSIONS.len()];
         v[0] = true; // .zip
         v[2] = true; // .rar
-        v[7] = true; // .epub
+        v[8] = true; // .epub
         v
     }
 
@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn enabled_array_round_trips_through_from_enabled() {
-        const N: usize = 12;
+        const N: usize = registry::EXTENSIONS.len();
         let original = baseline_enabled();
         let model = ExtensionModel::from_enabled(&original);
         let snapshot: [bool; N] = model.enabled_array::<N>();
@@ -235,16 +235,16 @@ mod tests {
         let model = ExtensionModel::from_enabled(&baseline_enabled());
         let mut new_enabled = baseline_enabled();
         new_enabled[1] = true; // .cbz
-        new_enabled[7] = false; // .epub
+        new_enabled[8] = false; // .epub
         model.replace_enabled(&new_enabled);
 
-        let snapshot = model.enabled_array::<12>();
+        let snapshot = model.enabled_array::<{ registry::EXTENSIONS.len() }>();
         assert!(snapshot[0]); // .zip still on
         assert!(snapshot[1]); // .cbz newly on
         assert!(snapshot[2]); // .rar still on
-        assert!(!snapshot[7]); // .epub newly off
+        assert!(!snapshot[8]); // .epub newly off
         // Spot-check the rest stayed off.
         assert!(!snapshot[3]);
-        assert!(!snapshot[11]);
+        assert!(!snapshot[12]);
     }
 }

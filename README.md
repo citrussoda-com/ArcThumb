@@ -6,7 +6,7 @@
 [![Version](https://img.shields.io/github/v/release/citrussoda-com/ArcThumb?label=version&color=green)](https://github.com/citrussoda-com/ArcThumb/releases)
 [![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%2F11-lightgrey.svg)](#)
 
-A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for archive files (ZIP, RAR, 7Z, CBZ, CBR, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
+A Windows Explorer shell extension that shows cover thumbnails and preview-pane previews for archive files (ZIP, RAR, 7Z, TAR, CBZ, CBR, CB7, CBT) and ebooks (EPUB, FB2, MOBI, AZW, AZW3).
 
 ArcThumb is inspired by [CBXShell](https://github.com/T800G/CBXShell) and [DarkThumbs](https://github.com/fire-eggs/DarkThumbs), rewritten in Rust with WebP support and Windows 10/11 as the baseline.
 
@@ -40,7 +40,7 @@ No pressure. Starring the repo or sending a clear bug report is worth just as mu
 | `.zip`, `.cbz` | ZIP / Comic Book ZIP | |
 | `.rar`, `.cbr` | RAR / Comic Book RAR | |
 | `.7z`, `.cb7`  | 7-Zip / Comic Book 7z | |
-| `.cbt`         | Comic Book TAR | uncompressed tar |
+| `.tar`, `.cbt` | TAR / Comic Book TAR | uncompressed only, not `.tar.gz` |
 | `.epub`        | EPUB 2 / EPUB 3 | OPF manifest |
 | `.fb2`         | FictionBook 2 | inline base64 binaries |
 | `.mobi`, `.azw`, `.azw3` | Amazon Kindle | EXTH 201 CoverOffset |

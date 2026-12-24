@@ -85,8 +85,8 @@ const PREVHOST_APPID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
 
 /// File extensions that ArcThumb handles.
 pub const EXTENSIONS: &[&str] = &[
-    ".zip", ".cbz", ".rar", ".cbr", ".7z", ".cb7", ".cbt", ".epub", ".fb2", ".mobi", ".azw",
-    ".azw3",
+    ".zip", ".cbz", ".rar", ".cbr", ".7z", ".cb7", ".tar", ".cbt", ".epub", ".fb2", ".mobi",
+    ".azw", ".azw3",
 ];
 
 /// Extensions bound by every build that predates the `KnownExtensions`

@@ -1075,7 +1075,7 @@ mod tests {
         assert!(s.overlay_allowed_for(".azw"));
         assert!(s.overlay_allowed_for(".zip"));
         // No toggle exists for an extension ArcThumb does not register.
-        assert!(s.overlay_allowed_for(".tar"));
+        assert!(s.overlay_allowed_for(".pdf"));
     }
 
     #[test]
