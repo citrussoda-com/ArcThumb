@@ -28,6 +28,9 @@
 //!     (Default)                = "{CLSID_ARCTHUMB}"
 //! ```
 //!
+//! The preview handler has the same two entries under its own CLSID and
+//! IID, plus a value in [`PREVIEW_HANDLERS`].
+//!
 //! ## Two callers
 //!
 //! Both the DLL's `DllRegisterServer` and the separate `arcthumb-config`
@@ -107,6 +110,12 @@ const KNOWN_EXTENSIONS_VALUE: &str = "KnownExtensions";
 
 /// Production parent key for shell extension registrations.
 const CLASSES_BASE: &str = "Software\\Classes";
+
+/// Explorer's list of preview handlers: one value per handler, with the
+/// CLSID as its name. Microsoft documents it as optional, but Explorer
+/// does not start a handler that is missing here and shows the thumbnail
+/// instead (seen on Windows build 26100).
+const PREVIEW_HANDLERS: &str = r"Software\Microsoft\Windows\CurrentVersion\PreviewHandlers";
 
 /// Production parent key for COM CLSIDs.
 const CLSID_BASE: &str = "Software\\Classes\\CLSID";
@@ -225,6 +234,24 @@ fn unregister_clsid_at(root: &RegKey, clsid_root: &str) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// Add ArcThumb to Explorer's list of preview handlers.
+fn list_preview_handler_at(root: &RegKey, list: &str) -> io::Result<()> {
+    let (key, _) = root.create_subkey(list)?;
+    key.set_value(PREVIEW.clsid_str, &PREVIEW.display_name)
+}
+
+/// Undo [`list_preview_handler_at`]. The key is shared with every other
+/// preview handler, so only our value goes.
+fn unlist_preview_handler_at(root: &RegKey, list: &str) -> io::Result<()> {
+    let removed = root
+        .open_subkey_with_flags(list, KEY_WRITE)
+        .and_then(|key| key.delete_value(PREVIEW.clsid_str));
+    match removed {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -437,14 +464,29 @@ pub fn read_registered_dll_path(scopes: &[Scope]) -> Option<PathBuf> {
 // =============================================================================
 
 /// Write the preview-handler CLSID subtree, including the AppID
-/// pointing at prevhost.exe and the InprocServer32 entry.
+/// pointing at prevhost.exe and the InprocServer32 entry, and add the
+/// handler to Explorer's list.
 pub fn register_preview_clsid(scope: Scope, dll_path: &Path) -> io::Result<()> {
-    register_clsid_at(&scope.root_key(), &PREVIEW.clsid_root(), dll_path, &PREVIEW)
+    let root = scope.root_key();
+    register_clsid_at(&root, &PREVIEW.clsid_root(), dll_path, &PREVIEW)?;
+    list_preview_handler_at(&root, PREVIEW_HANDLERS)
 }
 
-/// Delete the preview-handler CLSID subtree. Best effort.
+/// Undo [`register_preview_clsid`]. Tries both parts even if one fails.
 pub fn unregister_preview_clsid(scope: Scope) -> io::Result<()> {
-    unregister_clsid_at(&scope.root_key(), &PREVIEW.clsid_root())
+    let root = scope.root_key();
+    let unlisted = unlist_preview_handler_at(&root, PREVIEW_HANDLERS);
+    unregister_clsid_at(&root, &PREVIEW.clsid_root())?;
+    unlisted
+}
+
+/// Is the preview handler in Explorer's list?
+pub fn is_preview_handler_listed(scope: Scope) -> bool {
+    scope
+        .root_key()
+        .open_subkey(PREVIEW_HANDLERS)
+        .and_then(|key| key.get_value::<String, _>(PREVIEW_CLSID_STR))
+        .is_ok()
 }
 
 /// Wire one extension to the preview-handler CLSID via its
@@ -728,6 +770,24 @@ mod tests {
 
         unregister_clsid_at(&hkcu(), &clsid_root).expect("unregister");
         assert!(!is_subkey_present(&hkcu(), &clsid_root));
+    }
+
+    #[test]
+    fn listing_the_preview_handler_leaves_others_alone() {
+        let sandbox = unique_sandbox("preview_list");
+        let _guard = SandboxGuard(sandbox.clone());
+        unlist_preview_handler_at(&hkcu(), &sandbox).expect("nothing to remove");
+
+        let (key, _) = hkcu().create_subkey(&sandbox).unwrap();
+        key.set_value("{OTHER}", &"Other").unwrap();
+        list_preview_handler_at(&hkcu(), &sandbox).expect("list");
+        let name: String = key.get_value(PREVIEW_CLSID_STR).expect("read back");
+        assert_eq!(name, PREVIEW.display_name);
+
+        unlist_preview_handler_at(&hkcu(), &sandbox).expect("unlist");
+        assert!(key.get_value::<String, _>(PREVIEW_CLSID_STR).is_err());
+        assert!(key.get_value::<String, _>("{OTHER}").is_ok());
+        unlist_preview_handler_at(&hkcu(), &sandbox).expect("already gone");
     }
 
     #[test]

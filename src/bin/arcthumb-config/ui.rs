@@ -256,6 +256,9 @@ fn push_model(window: &MainWindow, model: &UiModel) {
     });
     window.set_cover_mode(state::cover_mode_to_index(model.settings.cover_mode));
     window.set_enable_preview(model.preview_enabled);
+    window.set_preview_layout(state::preview_layout_to_index(
+        model.settings.preview_layout,
+    ));
     window.set_overlay_border(model.settings.overlay_border);
     window.set_overlay_label(model.settings.overlay_label);
 }
@@ -278,6 +281,7 @@ fn collect_from_ui(
         overlay_border: window.get_overlay_border(),
         overlay_label: window.get_overlay_label(),
         overlay_exts_mask: state::overlay_ext_vec_to_mask(&lists.overlay.enabled_vec()),
+        preview_layout: state::preview_layout_from_index(window.get_preview_layout()),
     };
     (settings, ext_enabled, window.get_enable_preview())
 }
@@ -444,7 +448,7 @@ mod tests {
     //! default parallel test runner.
 
     use super::*;
-    use arcthumb::settings::{CoverMode, SortOrder};
+    use arcthumb::settings::{CoverMode, PreviewLayout, SortOrder};
     use slint::Model;
 
     fn baseline_model() -> UiModel {
@@ -574,6 +578,34 @@ mod tests {
             assert_eq!(settings.cover_mode, CoverMode::Ignore);
             assert_eq!(ext_enabled, [true; EXT_COUNT]);
             assert!(!preview);
+        }
+
+        // ---- preview dropdown round-trips every PreviewLayout ------
+        {
+            for layout in [
+                PreviewLayout::Grid,
+                PreviewLayout::CoverAndGrid,
+                PreviewLayout::Cover,
+            ] {
+                let window = MainWindow::new().expect("create MainWindow");
+                let settings = Settings {
+                    preview_layout: layout,
+                    ..Settings::default()
+                };
+                let model = UiModel {
+                    image_ext_enabled: state::image_ext_mask_to_vec(
+                        settings.enabled_image_exts_mask,
+                    ),
+                    settings,
+                    scope: arcthumb::registry::Scope::PerUser,
+                    ext_enabled: [true; EXT_COUNT],
+                    preview_enabled: true,
+                };
+                let lists = ExtensionLists::from_model(&model);
+                push_model(&window, &model);
+                let (collected, _, _) = collect_from_ui(&window, &lists);
+                assert_eq!(collected.preview_layout, layout);
+            }
         }
 
         // ---- cover_mode dropdown round-trips every CoverMode -------

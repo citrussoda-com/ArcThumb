@@ -72,7 +72,7 @@ msgstr ""
 "この 2 つの設定は変更されませんでした。"
 
 #. Manual "check for updates", triggered from the Help menu.
-#: ui/main.slint:72 ui/main.slint:190
+#: ui/main.slint:72 ui/main.slint:195
 msgid "Check for updates"
 msgstr "更新を確認"
 
@@ -95,129 +95,141 @@ msgstr "https://citrussoda.com/arcthumb/sponsor"
 msgid "ArcThumb Configuration"
 msgstr "ArcThumb 設定"
 
-#: ui/main.slint:181
+#: ui/main.slint:186
 msgid "File"
 msgstr "ファイル"
 
-#: ui/main.slint:183
+#: ui/main.slint:188
 msgid "Exit"
 msgstr "終了"
 
-#: ui/main.slint:188
+#: ui/main.slint:193
 msgid "Help"
 msgstr "ヘルプ"
 
-#: ui/main.slint:194
+#: ui/main.slint:199
 msgid "Support ArcThumb"
 msgstr "ArcThumb を支援する"
 
-#: ui/main.slint:198 ui/main.slint:411
+#: ui/main.slint:203 ui/main.slint:431
 msgid "About ArcThumb"
 msgstr "ArcThumb について"
 
-#: ui/main.slint:227
+#: ui/main.slint:232
 msgid "Files"
 msgstr "対象ファイル"
 
-#: ui/main.slint:231
+#: ui/main.slint:236
 msgid "Enabled extensions"
 msgstr "有効にする拡張子"
 
-#: ui/main.slint:254
+#: ui/main.slint:259
 msgid "Image formats used for thumbnails (inside archives)"
 msgstr "サムネイルに使う画像形式 (アーカイブ内)"
 
-#: ui/main.slint:273
+#: ui/main.slint:278
 msgid "Thumbnail"
 msgstr "サムネイル"
 
-#: ui/main.slint:277
+#: ui/main.slint:282
 msgid "Sort order"
 msgstr "並び順"
 
-#: ui/main.slint:281
+#: ui/main.slint:286
 msgid "Natural (page2 < page10)"
 msgstr "自然順 (page2 < page10)"
 
-#: ui/main.slint:282
+#: ui/main.slint:287
 msgid "Alphabetical"
 msgstr "アルファベット順"
 
-#: ui/main.slint:294
+#: ui/main.slint:299
 msgid "Cover image (cover / folder / thumb / thumbnail / front)"
 msgstr "カバー画像 (cover / folder / thumb / thumbnail / front)"
 
-#: ui/main.slint:298
+#: ui/main.slint:303
 msgid "Use cover if present, else first page"
 msgstr "カバーを優先（無ければ先頭ページ）"
 
-#: ui/main.slint:299
+#: ui/main.slint:304
 msgid "Cover only (no thumbnail otherwise)"
 msgstr "カバーがあるときだけ表示（無ければ通常アイコン）"
 
-#: ui/main.slint:300
+#: ui/main.slint:305
 msgid "Always use first page"
 msgstr "常に先頭ページを使う"
 
-#: ui/main.slint:308 ui/main.slint:354
+#: ui/main.slint:313 ui/main.slint:359
 msgid ""
 "To apply a change here to thumbnails that already exist, use Regenerate "
 "thumbnails."
 msgstr "作成済みのサムネイルに反映するには「サムネイルを再生成」を実行してください。"
 
-#: ui/main.slint:313
+#: ui/main.slint:318
 msgid "Display"
 msgstr "表示"
 
-#: ui/main.slint:317
+#: ui/main.slint:322
 msgid "Identification overlay"
 msgstr "識別オーバーレイ"
 
-#: ui/main.slint:322
+#: ui/main.slint:327
 msgid "Mark archives with a coloured border"
 msgstr "アーカイブを色付きの枠線で示す"
 
-#: ui/main.slint:327
+#: ui/main.slint:332
 msgid "Mark archives with a format label (CBZ, EPUB, ...)"
 msgstr "アーカイブにフォーマットラベルを表示 (CBZ, EPUB, ...)"
 
-#: ui/main.slint:332
+#: ui/main.slint:337
 msgid "Show the overlay on these file types:"
 msgstr "オーバーレイを付ける拡張子:"
 
-#: ui/main.slint:358
+#: ui/main.slint:363
 msgid "Preview pane"
 msgstr "プレビュー ウィンドウ"
 
-#: ui/main.slint:361
+#: ui/main.slint:368
 msgid "Enable preview pane (Alt+P)"
 msgstr "プレビュー ウィンドウを有効にする (Alt+P)"
 
-#: ui/main.slint:368
+#: ui/main.slint:375
+msgid "Cover and a small list of images"
+msgstr "表紙と小さな一覧"
+
+#: ui/main.slint:376
+msgid "List of images"
+msgstr "一覧"
+
+#: ui/main.slint:377
+msgid "Cover only"
+msgstr "表紙だけ"
+
+#: ui/main.slint:388
 msgid "Language"
 msgstr "言語"
 
-#: ui/main.slint:378
+#: ui/main.slint:398
 msgid "A language change shows up the next time you open this window."
 msgstr "言語の変更は、この設定画面を次に開いたときに反映されます。"
 
-#: ui/main.slint:389
+#: ui/main.slint:409
 msgid "Regenerate thumbnails"
 msgstr "サムネイルを再生成"
 
-#: ui/main.slint:394
+#: ui/main.slint:414
 msgid "OK"
 msgstr ""
 
-#: ui/main.slint:399
+#: ui/main.slint:419
 msgid "Cancel"
 msgstr "キャンセル"
 
-#: ui/main.slint:403
+#: ui/main.slint:423
 msgid "Apply"
 msgstr "適用"
 
-#: ui/main.slint:433
+#: ui/main.slint:453
 msgid ""
 "ArcThumb — archive thumbnail provider for Windows Explorer.\n\nThis "
 "application uses Slint (https://slint.dev) under the Slint Royalty-Free "
@@ -227,47 +239,47 @@ msgstr ""
 "このアプリケーションは Slint (https://slint.dev) を "
 "Slint Royalty-Free License 2.0 に基づいて使用しています。"
 
-#: ui/main.slint:445
+#: ui/main.slint:465
 msgid "Close"
 msgstr "閉じる"
 
-#: ui/main.slint:454
+#: ui/main.slint:474
 msgid "Update available"
 msgstr "アップデート通知"
 
-#: ui/main.slint:473
+#: ui/main.slint:493
 msgid "A new version of ArcThumb is available: v{}  (current: v{})"
 msgstr "ArcThumb の新しいバージョンがあります: v{}  (現在: v{})"
 
-#: ui/main.slint:478
+#: ui/main.slint:498
 msgid "Skip this version"
 msgstr "このバージョンをスキップ"
 
-#: ui/main.slint:488
+#: ui/main.slint:508
 msgid "Open download page"
 msgstr "ダウンロードページを開く"
 
-#: ui/main.slint:493
+#: ui/main.slint:513
 msgid "Remind me later"
 msgstr "あとで通知"
 
-#: ui/main.slint:501
+#: ui/main.slint:521
 msgid "Thank you for updating!"
 msgstr "アップデートありがとうございます！"
 
-#: ui/main.slint:519
+#: ui/main.slint:539
 msgid ""
 "ArcThumb has been updated to v{}.\nWould you like to support development?"
 msgstr "ArcThumb v{} にアップデートされました。\n開発を支援しますか？"
 
-#: ui/main.slint:524
+#: ui/main.slint:544
 msgid "Don't show this again"
 msgstr "今後表示しない"
 
-#: ui/main.slint:534
+#: ui/main.slint:554
 msgid "Open support page"
 msgstr "支援ページを開く"
 
-#: ui/main.slint:539
+#: ui/main.slint:559
 msgid "Maybe next time"
 msgstr "また今度"

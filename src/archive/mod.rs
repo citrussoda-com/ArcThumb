@@ -13,6 +13,7 @@
 //! extension is in `settings::SUPPORTED_IMAGE_EXTS` AND whose bit is
 //! set in the user's `enabled_image_exts_mask`.
 
+mod contents;
 mod detect;
 mod fb2;
 mod mobi;
@@ -21,7 +22,8 @@ mod sevenz;
 mod tar;
 mod zip;
 
-pub use rar::remove_temp_files;
+pub use contents::Contents;
+pub use rar::{Spool, remove_temp_files};
 
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
@@ -54,6 +56,11 @@ pub enum ContentKind {
     Fb2,
     Mobi,
 }
+
+/// Receives entries by their index in the archive, in the order a single
+/// pass reaches them: the bytes, or the error that reading them gave.
+/// `Break` ends the pass.
+type Deliver<'a> = &'a mut dyn FnMut(usize, Result<Vec<u8>, Box<dyn Error>>) -> ControlFlow<()>;
 
 /// The best image in an archive that could be decoded.
 pub struct Decoded<T> {
@@ -128,6 +135,22 @@ fn offer_images<R: Read + Seek>(
     settings: &Settings,
     offer: Offer,
 ) -> Result<ContentKind, Box<dyn Error>> {
+    match checked_format(&mut reader)? {
+        Format::Zip => zip::zip_offer_images(reader, settings, offer),
+        Format::SevenZ => {
+            sevenz::sevenz_offer_images(reader, settings, offer).map(|()| ContentKind::SevenZ)
+        }
+        Format::Rar => rar::rar_offer_images(reader, settings, offer).map(|()| ContentKind::Rar),
+        Format::Tar => tar::tar_offer_images(reader, settings, offer).map(|()| ContentKind::Tar),
+        Format::Fb2 => fb2::fb2_offer_cover(reader, offer).map(|()| ContentKind::Fb2),
+        Format::Mobi => mobi::mobi_offer_cover(reader, offer).map(|()| ContentKind::Mobi),
+        Format::Unknown => Err("unrecognised archive format".into()),
+    }
+}
+
+/// Detect the format of `reader` and check the archive against the size
+/// cap for it. Leaves the stream at its start.
+fn checked_format<R: Read + Seek>(reader: &mut R) -> Result<Format, Box<dyn Error>> {
     // Detect format first so the size cap can be format-aware: ZIP and 7z
     // are random-access via their footer index, so file size is a poor
     // proxy for memory cost. The other formats keep the tighter 2 GiB cap.
@@ -142,18 +165,7 @@ fn offer_images<R: Read + Seek>(
         return Err(format!("archive too large ({total} bytes > {max_size} limit)").into());
     }
     reader.seek(SeekFrom::Start(0))?;
-
-    match format {
-        Format::Zip => zip::zip_offer_images(reader, settings, offer),
-        Format::SevenZ => {
-            sevenz::sevenz_offer_images(reader, settings, offer).map(|()| ContentKind::SevenZ)
-        }
-        Format::Rar => rar::rar_offer_images(reader, settings, offer).map(|()| ContentKind::Rar),
-        Format::Tar => tar::tar_offer_images(reader, settings, offer).map(|()| ContentKind::Tar),
-        Format::Fb2 => fb2::fb2_offer_cover(reader, offer).map(|()| ContentKind::Fb2),
-        Format::Mobi => mobi::mobi_offer_cover(reader, offer).map(|()| ContentKind::Mobi),
-        Format::Unknown => Err("unrecognised archive format".into()),
-    }
+    Ok(format)
 }
 
 /// Size cap that applies to a given detected format. Random-access

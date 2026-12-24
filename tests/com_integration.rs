@@ -31,7 +31,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, RECT, S_OK};
+use windows::Win32::Foundation::{
+    COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, RECT, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
 };
@@ -46,7 +48,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE,
-    PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, WINDOW_EX_STYLE, WS_POPUP,
+    PeekMessageW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WINDOW_EX_STYLE, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WS_POPUP,
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, w};
 
@@ -136,6 +139,7 @@ fn to_wide(path: &std::path::Path) -> Vec<u16> {
 // GDI colours are 0x00BBGGRR.
 const RED: COLORREF = COLORREF(0x0000_00FF);
 const BLUE: COLORREF = COLORREF(0x00FF_0000);
+const GREEN: COLORREF = COLORREF(0x0000_FF00);
 
 /// Build a tiny in-memory PNG so we have realistic image bytes for
 /// the archive entry. Using the `image` crate keeps the fixture
@@ -153,14 +157,20 @@ fn make_tiny_png(color: COLORREF) -> Vec<u8> {
 
 /// Wrap a single PNG in an in-memory ZIP and return the bytes.
 fn make_test_zip(color: COLORREF) -> Vec<u8> {
+    make_test_zip_of(&[color])
+}
+
+/// Wrap one PNG per colour in an in-memory ZIP, in display order.
+fn make_test_zip_of(colors: &[COLORREF]) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
-    let png = make_tiny_png(color);
     let mut buf = Vec::new();
     {
         let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
         let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        w.start_file("01.png", opts).unwrap();
-        std::io::Write::write_all(&mut w, &png).unwrap();
+        for (i, color) in colors.iter().enumerate() {
+            w.start_file(format!("{:02}.png", i + 1), opts).unwrap();
+            std::io::Write::write_all(&mut w, &make_tiny_png(*color)).unwrap();
+        }
         w.finish().unwrap();
     }
     buf
@@ -433,12 +443,17 @@ fn pump_messages() {
 /// Run the message loop until the pixel at (200, 200) of `hwnd` has the
 /// colour `expected`, for at most five seconds. Returns the last colour.
 fn wait_for_centre(hwnd: HWND, expected: COLORREF) -> COLORREF {
+    wait_for_pixel(hwnd, 200, 200, expected)
+}
+
+/// The same for any point of `hwnd`.
+fn wait_for_pixel(hwnd: HWND, x: i32, y: i32, expected: COLORREF) -> COLORREF {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         pump_messages();
         let color = unsafe {
             let dc = GetDC(Some(hwnd));
-            let color = GetPixel(dc, 200, 200);
+            let color = GetPixel(dc, x, y);
             ReleaseDC(Some(hwnd), dc);
             color
         };
@@ -532,6 +547,83 @@ fn preview_handler_end_to_end() {
     );
 
     // Cleanup the parent we created.
+    unsafe {
+        let _ = DestroyWindow(parent);
+    }
+}
+
+/// An archive with several images shows all of them. A click opens one,
+/// the keyboard moves to the next and back to the list.
+///
+/// Relies on the default "PreviewLayout", so it fails on a machine where
+/// ArcThumb is set to show something else.
+#[test]
+fn preview_lists_every_image_and_opens_them() {
+    let _com = ComApartment::enter();
+    let (_dll, factory) = load_preview_factory();
+    let unknown: windows::core::IUnknown =
+        unsafe { factory.CreateInstance(None).expect("CreateInstance failed") };
+    let preview: IPreviewHandler = unknown.cast().expect("IPreviewHandler");
+    let init: IInitializeWithStream = unknown.cast().expect("IInitializeWithStream");
+    let ole: IOleWindow = unknown.cast().expect("IOleWindow");
+
+    let zip = make_test_zip_of(&[RED, BLUE, GREEN]);
+    let stream = unsafe { SHCreateMemStream(Some(&zip)) }.expect("SHCreateMemStream");
+    let parent = create_hidden_parent();
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 400,
+    };
+    unsafe {
+        init.Initialize(&stream, 0).expect("Initialize");
+        preview.SetWindow(parent, &rect).expect("SetWindow");
+        preview.DoPreview().expect("DoPreview");
+        let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+    }
+    let child = unsafe { ole.GetWindow().expect("GetWindow") };
+
+    // Three columns, each about 120 pixels wide.
+    for (x, color) in [(65, RED), (190, BLUE), (315, GREEN)] {
+        assert_eq!(wait_for_pixel(child, x, 65, color), color, "tile at {x}");
+    }
+
+    let send = |msg: u32, wparam: usize, lparam: isize| unsafe {
+        SendMessageW(child, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam)));
+    };
+    let blue_tile = 65 << 16 | 190;
+    send(WM_LBUTTONDOWN, 0, blue_tile);
+    send(WM_LBUTTONUP, 0, blue_tile);
+    assert_eq!(wait_for_centre(child, BLUE), BLUE, "clicked image");
+
+    const VK_ESCAPE: usize = 0x1B;
+    const VK_RIGHT: usize = 0x27;
+    send(WM_KEYDOWN, VK_RIGHT, 0);
+    assert_eq!(wait_for_centre(child, GREEN), GREEN, "next image");
+    send(WM_KEYDOWN, VK_RIGHT, 0);
+    assert_eq!(wait_for_centre(child, RED), RED, "around the end");
+    send(WM_KEYDOWN, VK_ESCAPE, 0);
+    assert_eq!(wait_for_pixel(child, 315, 65, GREEN), GREEN, "list again");
+
+    // The next file has a single image: no list, just that image.
+    let next = unsafe { SHCreateMemStream(Some(&make_test_zip(BLUE))) }.expect("SHCreateMemStream");
+    unsafe {
+        init.Initialize(&next, 0).expect("second Initialize");
+        preview.DoPreview().expect("second DoPreview");
+    }
+    assert_eq!(wait_for_centre(child, BLUE), BLUE, "next file");
+
+    // Leaving while images are still being loaded.
+    let many = make_test_zip_of(&[RED; 250]);
+    let many = unsafe { SHCreateMemStream(Some(&many)) }.expect("SHCreateMemStream");
+    unsafe {
+        init.Initialize(&many, 0).expect("third Initialize");
+        preview.DoPreview().expect("third DoPreview");
+        preview.Unload().expect("Unload");
+    }
+    assert!(!unsafe { IsWindow(Some(child)) }.as_bool());
+    pump_messages();
     unsafe {
         let _ = DestroyWindow(parent);
     }

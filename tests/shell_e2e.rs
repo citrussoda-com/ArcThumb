@@ -34,13 +34,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT, COINIT_APARTMENTTHREADED,
-    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
+    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, STGM_READ,
 };
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
 use windows::Win32::UI::Shell::{
     IPreviewHandler, IShellItemImageFactory, IThumbnailProvider, SHCreateItemFromParsingName,
-    SHCreateMemStream, SIIGBF_THUMBNAILONLY, WTS_ALPHATYPE,
+    SHCreateMemStream, SHCreateStreamOnFileEx, SIIGBF_THUMBNAILONLY, WTS_ALPHATYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW, GetWindowTextW,
@@ -504,6 +504,7 @@ fn installer_installs_upgrades_and_uninstalls() {
                 "{scope:?} setup also registered {other:?}"
             );
         }
+        assert!(registry::is_preview_handler_listed(scope), "{scope:?}");
         assert_gui_opens(&config);
 
         // Upgrading keeps what the user switched off.
@@ -538,6 +539,7 @@ fn installer_installs_upgrades_and_uninstalls() {
             !registry::is_clsid_registered(scope),
             "{scope:?}: CLSID left"
         );
+        assert!(!registry::is_preview_handler_listed(scope), "{scope:?}");
         for ext in registry::EXTENSIONS {
             assert!(
                 !registry::is_extension_registered(scope, ext),
@@ -619,7 +621,7 @@ fn changed_settings_apply_to_the_next_thumbnail() {
 #[test]
 #[ignore = "changes the machine's shell registration"]
 fn preview_pane_shows_cover() {
-    check_preview_pane(&make_cbz());
+    check_preview_pane("one.cbz", &make_cbz(), &[(200, 200, COVER_RGB)]);
 }
 
 /// RAR is the one format that goes through a temp file, and
@@ -627,10 +629,33 @@ fn preview_pane_shows_cover() {
 #[test]
 #[ignore = "changes the machine's shell registration"]
 fn preview_pane_shows_cover_of_rar() {
-    check_preview_pane(&make_cbr());
+    check_preview_pane("one.cbr", &make_cbr(), &[(200, 200, COVER_RGB)]);
 }
 
-fn check_preview_pane(bytes: &[u8]) {
+/// All but the first image are read on another thread, through a stream
+/// that lives in this process. Only a real `prevhost.exe` shows whether
+/// that works.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn preview_pane_lists_images() {
+    let _restore = RestoreSettings(Settings::load_from_registry());
+    Settings::default()
+        .save_to_registry()
+        .expect("save settings");
+    let (first, second) = (cover_png(), png_of(PAGE_RGB));
+    let zip = zip_of(&[("01.png", &first), ("02.png", &second), ("03.png", &first)]);
+    // Three columns, each about 120 pixels wide.
+    let tiles = [
+        (65, 65, COVER_RGB),
+        (190, 65, PAGE_RGB),
+        (315, 65, COVER_RGB),
+    ];
+    check_preview_pane("list.zip", &zip, &tiles);
+}
+
+/// Preview the file and wait until every point (x, y) of the pane has the
+/// expected colour.
+fn check_preview_pane(name: &str, bytes: &[u8], expected: &[(i32, i32, [u8; 3])]) {
     const SIDE: i32 = 400;
     let _registered = Registered::new();
     let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
@@ -668,7 +693,10 @@ fn check_preview_pane(bytes: &[u8]) {
         right: SIDE,
         bottom: SIDE,
     };
-    let stream: IStream = unsafe { SHCreateMemStream(Some(bytes)) }.expect("stream");
+    let file = TempFile::new(name, bytes);
+    let path = HSTRING::from(file.0.as_os_str());
+    let stream: IStream =
+        unsafe { SHCreateStreamOnFileEx(&path, STGM_READ.0, 0, false, None) }.expect("stream");
 
     let child = unsafe {
         init.Initialize(&stream, 0).expect("Initialize");
@@ -688,14 +716,16 @@ fn check_preview_pane(bytes: &[u8]) {
 
     // Painting happens in the other process, so give it time.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let rgb = loop {
-        pump_messages(Duration::from_millis(100));
-        let rgb = pixel_at(child, SIDE / 2, SIDE / 2);
-        if is_cover(rgb) || Instant::now() > deadline {
-            break rgb;
-        }
-    };
-    assert!(is_cover(rgb), "centre pixel of the preview is {rgb:?}");
+    for &(x, y, colour) in expected {
+        let rgb = loop {
+            pump_messages(Duration::from_millis(100));
+            let rgb = pixel_at(child, x, y);
+            if is_close(rgb, colour) || Instant::now() > deadline {
+                break rgb;
+            }
+        };
+        assert!(is_close(rgb, colour), "{name}: pixel {x},{y} is {rgb:?}");
+    }
 
     unsafe { preview.Unload().expect("Unload") };
     assert!(

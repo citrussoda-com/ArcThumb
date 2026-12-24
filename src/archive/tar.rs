@@ -4,54 +4,57 @@
 
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::ControlFlow;
 
-use super::Offer;
+use super::{Deliver, Offer};
 use crate::limits;
 use crate::settings::Settings;
+
+/// Walk the archive and collect the image entries within the size cap,
+/// each with its position in the archive.
+pub(super) fn list_images<R: Read + Seek>(
+    reader: &mut R,
+    settings: &Settings,
+) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = tar::Archive::new(reader);
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    for (index, entry) in archive.entries_with_seek()?.enumerate() {
+        if index >= limits::MAX_ARCHIVE_ENTRIES {
+            return Err(format!(
+                "archive has too many entries (> {} limit)",
+                limits::MAX_ARCHIVE_ENTRIES
+            )
+            .into());
+        }
+        let entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        if entry.size() > limits::MAX_ENTRY_SIZE {
+            continue;
+        }
+        // `path_bytes`, not `path`: on Windows `path()` fails for a
+        // name that isn't UTF-8, and one Shift_JIS name would then
+        // take the whole archive down with it. A lossy name is good
+        // enough to sort and to check the extension.
+        let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+        if settings.accepts_image_ext(&name) {
+            candidates.push((index, name));
+        }
+    }
+    Ok(candidates)
+}
 
 pub(super) fn tar_offer_images<R: Read + Seek>(
     mut reader: R,
     settings: &Settings,
     offer: Offer,
 ) -> Result<(), Box<dyn Error>> {
-    // Pass 1: walk the archive and collect image entries, each with
-    // its position in the archive. The block scope drops the
-    // `tar::Archive` (and its borrow of `reader`) before we seek for
-    // pass 2.
-    let ranked = {
-        reader.seek(SeekFrom::Start(0))?;
-        let mut archive = tar::Archive::new(&mut reader);
-        let mut candidates: Vec<(usize, String)> = Vec::new();
-        for (index, entry) in archive.entries_with_seek()?.enumerate() {
-            if index >= limits::MAX_ARCHIVE_ENTRIES {
-                return Err(format!(
-                    "archive has too many entries (> {} limit)",
-                    limits::MAX_ARCHIVE_ENTRIES
-                )
-                .into());
-            }
-            let entry = entry?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            if entry.size() > limits::MAX_ENTRY_SIZE {
-                continue;
-            }
-            // `path_bytes`, not `path`: on Windows `path()` fails for a
-            // name that isn't UTF-8, and one Shift_JIS name would then
-            // take the whole archive down with it. A lossy name is good
-            // enough to sort and to check the extension.
-            let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-            if settings.accepts_image_ext(&name) {
-                candidates.push((index, name));
-            }
-        }
-        settings.rank_images(candidates)
-    };
-
-    // Pass 2: walk again and extract the entry at the chosen position,
-    // normally just for the first candidate.
-    for (index, name) in ranked {
+    let candidates = list_images(&mut reader, settings)?;
+    // Walk again and extract the entry at the chosen position, normally
+    // just for the first candidate.
+    for (index, name) in settings.rank_images(candidates) {
         if offer(&name, read_entry(&mut reader, index)).is_break() {
             break;
         }
@@ -59,18 +62,39 @@ pub(super) fn tar_offer_images<R: Read + Seek>(
     Ok(())
 }
 
-/// Extract the entry at position `index`. Matching on position instead
+/// Extract the entry at position `target`. Matching on position instead
 /// of on the name means a second entry with the same name can't stand
 /// in for the one that was picked.
-fn read_entry<R: Read + Seek>(reader: &mut R, index: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+fn read_entry<R: Read + Seek>(reader: &mut R, target: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut captured = None;
+    read_entries(reader, &|index| index == target, &mut |_, bytes| {
+        captured = Some(bytes);
+        ControlFlow::Break(())
+    })?;
+    captured.unwrap_or_else(|| Err("tar target not found on second pass".into()))
+}
+
+/// Extract the entries whose position is `wanted`, in archive order,
+/// until `deliver` breaks.
+pub(super) fn read_entries<R: Read + Seek>(
+    reader: &mut R,
+    wanted: &dyn Fn(usize) -> bool,
+    deliver: Deliver,
+) -> Result<(), Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = tar::Archive::new(reader);
-    let entry = archive
-        .entries_with_seek()?
-        .nth(index)
-        .ok_or("tar target not found on second pass")??;
-    let size = entry.size();
-    Ok(limits::read_capped(entry, size, limits::MAX_ENTRY_SIZE)?)
+    for (index, entry) in archive.entries_with_seek()?.enumerate() {
+        let entry = entry?;
+        if !wanted(index) {
+            continue;
+        }
+        let size = entry.size();
+        let bytes = limits::read_capped(entry, size, limits::MAX_ENTRY_SIZE);
+        if deliver(index, bytes.map_err(Into::into)).is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
