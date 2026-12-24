@@ -456,7 +456,7 @@ mod tests {
         // A non-trivial subset so a flipped index is detectable.
         ext[0] = true; // .zip
         ext[2] = true; // .rar
-        ext[7] = true; // .epub
+        ext[8] = true; // .epub
         let settings = Settings::default();
         UiModel {
             image_ext_enabled: state::image_ext_mask_to_vec(settings.enabled_image_exts_mask),
@@ -690,13 +690,13 @@ mod tests {
             window.set_image_extensions(lists.image.as_model());
             push_model(&window, &model);
             lists.archive.toggle(5); // .cb7
-            lists.archive.toggle(11); // .azw3
+            lists.archive.toggle(12); // .azw3
 
             let (_, ext, _) = collect_from_ui(&window, &lists);
             assert!(ext[5], ".cb7 should be on (index 5)");
-            assert!(ext[11], ".azw3 should be on (index 11)");
+            assert!(ext[12], ".azw3 should be on (index 12)");
             for (i, on) in ext.iter().enumerate() {
-                if i != 5 && i != 11 {
+                if i != 5 && i != 12 {
                     assert!(!on, "index {i} should be off");
                 }
             }

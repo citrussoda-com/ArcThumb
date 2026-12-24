@@ -162,6 +162,17 @@ fn make_cbz() -> Vec<u8> {
     zip_of(&[("01.png", &cover_png())])
 }
 
+fn make_tar() -> Vec<u8> {
+    let png = cover_png();
+    let mut header = tar::Header::new_ustar();
+    header.set_size(png.len() as u64);
+    header.set_mode(0o644);
+    let mut w = tar::Builder::new(Vec::new());
+    w.append_data(&mut header, "01.png", png.as_slice())
+        .expect("write entry");
+    w.into_inner().expect("finish tar")
+}
+
 /// A RAR4 archive with one uncompressed image. No crate can write RAR,
 /// so the blocks are put together by hand.
 fn make_cbr() -> Vec<u8> {
@@ -567,6 +578,7 @@ fn shell_shows_thumbnails() {
     for (name, bytes) in [
         ("book.cbz", make_cbz()),
         ("book.cbr", make_cbr()),
+        ("photos.tar", make_tar()),
         ("book.epub", make_epub()),
     ] {
         let file = TempFile::new(name, &bytes);
