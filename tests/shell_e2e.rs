@@ -504,6 +504,7 @@ fn installer_installs_upgrades_and_uninstalls() {
                 "{scope:?} setup also registered {other:?}"
             );
         }
+        assert!(registry::is_preview_handler_listed(scope), "{scope:?}");
         assert_gui_opens(&config);
 
         // Upgrading keeps what the user switched off.
@@ -538,6 +539,7 @@ fn installer_installs_upgrades_and_uninstalls() {
             !registry::is_clsid_registered(scope),
             "{scope:?}: CLSID left"
         );
+        assert!(!registry::is_preview_handler_listed(scope), "{scope:?}");
         for ext in registry::EXTENSIONS {
             assert!(
                 !registry::is_extension_registered(scope, ext),

@@ -149,6 +149,7 @@ Remove-Item -Path "$env:LOCALAPPDATA\Programs\ArcThumb" -Recurse -Force -ErrorAc
 # this, but if it errored mid-run there can be leftovers).
 Remove-Item -Path "HKCU:\Software\Classes\CLSID\{0F4F5659-D383-4945-A534-01E1EED1D23F}" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path "HKCU:\Software\Classes\CLSID\{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\PreviewHandlers" -Name "{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}" -ErrorAction SilentlyContinue
 
 Start-Process explorer
 .\target\installer\ArcThumb-Setup.exe
