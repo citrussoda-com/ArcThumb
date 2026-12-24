@@ -1,6 +1,6 @@
 [package]
 name = "arcthumb"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "Windows Shell Extension that generates Explorer thumbnails and preview-pane previews for archive files (ZIP/RAR/7Z/TAR/CBZ/CBR/CB7/CBT) and ebooks (EPUB/FB2/MOBI/AZW/AZW3)."
 license = "MIT OR Apache-2.0"
