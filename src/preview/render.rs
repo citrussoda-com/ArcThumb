@@ -7,10 +7,10 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, COLOR_WINDOW, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH, HDC, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, STRETCH_HALFTONE, SelectObject, SetBrushOrgEx,
-    SetStretchBltMode, StretchBlt,
+    BeginPaint, BitBlt, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateSolidBrush, DeleteDC, DeleteObject, EndPaint, FillRect, GetSysColor, HBITMAP, HBRUSH,
+    HDC, HGDIOBJ, InvalidateRect, PAINTSTRUCT, SRCCOPY, STRETCH_HALFTONE, SelectObject,
+    SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_TIMER, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
+use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
 use crate::{bitmap, resize};
 
@@ -39,10 +41,10 @@ pub(crate) struct CachedBitmap {
 }
 
 impl CachedBitmap {
-    /// Transparent parts get the window colour: the bitmap is drawn with
-    /// BitBlt, which ignores alpha.
-    pub fn new(mut image: image::RgbaImage) -> Option<Self> {
-        bitmap::flatten_onto(&mut image, system_window_rgb());
+    /// Transparent parts get the colour `background`: the bitmap is drawn
+    /// with BitBlt, which ignores alpha.
+    pub fn new(mut image: image::RgbaImage, background: [u8; 3]) -> Option<Self> {
+        bitmap::flatten_onto(&mut image, background);
         Some(Self {
             width: image.width() as i32,
             height: image.height() as i32,
@@ -203,11 +205,76 @@ unsafe extern "system" fn preview_wnd_proc(
     }
 }
 
-/// The system window-background colour as `[r, g, b]`.
-pub(super) fn system_window_rgb() -> [u8; 3] {
+/// The colours of the pane, as `[r, g, b]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Colors {
+    pub background: [u8; 3],
+    pub text: [u8; 3],
+}
+
+impl Default for Colors {
+    /// The system colours.
+    fn default() -> Self {
+        let system = |index| rgb(COLORREF(unsafe { GetSysColor(index) }));
+        Self {
+            background: system(COLOR_WINDOW),
+            text: system(COLOR_WINDOWTEXT),
+        }
+    }
+}
+
+impl Colors {
+    /// The background of Explorer's preview pane in dark mode, and a text
+    /// colour to go with it.
+    const DARK: Self = Self {
+        background: [32, 32, 32],
+        text: [255, 255, 255],
+    };
+
+    /// The colours that match Explorer. Dark mode does not change the
+    /// system colours, and `IPreviewHandlerVisuals` is no help either:
+    /// Explorer passes white there in dark mode too.
+    pub fn current() -> Self {
+        let system = Self::default();
+        let light_apps = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"));
+        Self::choose(system, light_apps.unwrap_or(1) == 0)
+    }
+
+    /// A contrast theme sets its own system colours, which win.
+    fn choose(system: Self, dark_mode: bool) -> Self {
+        if dark_mode && system.background == [255; 3] {
+            Self::DARK
+        } else {
+            system
+        }
+    }
+
+    /// `percent` of the way from the background to the text colour, so
+    /// that it works with a light, dark or high-contrast theme.
+    pub fn shade(self, percent: u32) -> [u8; 3] {
+        std::array::from_fn(|i| {
+            let mix =
+                u32::from(self.background[i]) * (100 - percent) + u32::from(self.text[i]) * percent;
+            (mix / 100) as u8
+        })
+    }
+
+    pub fn is_dark(self) -> bool {
+        let sum = |color: [u8; 3]| color.iter().map(|&c| u32::from(c)).sum::<u32>();
+        sum(self.background) < sum(self.text)
+    }
+}
+
+pub(super) fn rgb(color: COLORREF) -> [u8; 3] {
     // COLORREF is 0x00BBGGRR.
-    let color = unsafe { GetSysColor(COLOR_WINDOW) };
-    [color as u8, (color >> 8) as u8, (color >> 16) as u8]
+    let [r, g, b, _] = color.0.to_le_bytes();
+    [r, g, b]
+}
+
+pub(super) fn colorref([r, g, b]: [u8; 3]) -> COLORREF {
+    COLORREF(u32::from_le_bytes([r, g, b, 0]))
 }
 
 /// The client area of `hwnd`.
@@ -249,7 +316,7 @@ fn rebuild_cache(hwnd: HWND, this: &ArcThumbPreviewHandler) -> bool {
     let Ok(resized) = resize::exact(img, dest_w as u32, dest_h as u32) else {
         return false;
     };
-    let Some(cached) = CachedBitmap::new(resized) else {
+    let Some(cached) = CachedBitmap::new(resized, this.colors.get().background) else {
         return false;
     };
     *this.cache.borrow_mut() = Some(cached);
@@ -267,7 +334,8 @@ fn paint(hwnd: HWND, this: Option<&ArcThumbPreviewHandler>) {
         let buffer = CreateCompatibleBitmap(hdc, client.w.max(1), client.h.max(1));
         let old = SelectObject(buffer_dc, HGDIOBJ(buffer.0));
 
-        fill(buffer_dc, client, system_window_rgb());
+        let colors = this.map_or_else(Colors::default, |this| this.colors.get());
+        fill(buffer_dc, client, colors.background);
         // Caught here so that the buffer is freed and `EndPaint` runs:
         // without it Windows would send WM_PAINT forever.
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -296,7 +364,7 @@ fn paint(hwnd: HWND, this: Option<&ArcThumbPreviewHandler>) {
 
 fn paint_content(hwnd: HWND, hdc: HDC, client: Rect, this: &ArcThumbPreviewHandler) {
     if let Some(gallery) = this.gallery.borrow().as_ref() {
-        gallery.paint(hwnd, hdc, client);
+        gallery.paint(hwnd, hdc, client, this.colors.get());
         if !gallery.is_image_open() {
             return;
         }
@@ -341,9 +409,9 @@ fn paint_image(hwnd: HWND, hdc: HDC, this: &ArcThumbPreviewHandler) {
 }
 
 /// Fill `area` with a colour.
-pub(super) fn fill(hdc: HDC, area: Rect, [r, g, b]: [u8; 3]) {
+pub(super) fn fill(hdc: HDC, area: Rect, color: [u8; 3]) {
     unsafe {
-        let brush = CreateSolidBrush(COLORREF(u32::from_le_bytes([r, g, b, 0])));
+        let brush = CreateSolidBrush(colorref(color));
         FillRect(hdc, &to_win32(area), brush);
         let _ = DeleteObject(HGDIOBJ(brush.0));
     }
@@ -382,6 +450,30 @@ pub(super) fn fit_inside(src_w: u32, src_h: u32, box_w: i32, box_h: i32) -> (i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shades_run_from_background_to_text() {
+        assert_eq!(Colors::DARK.shade(0), Colors::DARK.background);
+        assert_eq!(Colors::DARK.shade(50), [143; 3]);
+        assert_eq!(Colors::DARK.shade(100), Colors::DARK.text);
+    }
+
+    #[test]
+    fn dark_mode_replaces_only_the_plain_white_background() {
+        let light = Colors {
+            background: [255; 3],
+            text: [0; 3],
+        };
+        let contrast = Colors {
+            background: [45, 50, 54],
+            text: [255; 3],
+        };
+        assert_eq!(Colors::choose(light, false), light);
+        assert_eq!(Colors::choose(light, true), Colors::DARK);
+        assert_eq!(Colors::choose(contrast, true), contrast);
+        assert!(Colors::DARK.is_dark() && contrast.is_dark() && !light.is_dark());
+        assert_eq!(rgb(colorref([1, 2, 3])), [1, 2, 3]);
+    }
 
     #[test]
     fn fit_inside_square_in_square() {

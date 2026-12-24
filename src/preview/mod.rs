@@ -48,6 +48,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
     IObjectWithSite, IObjectWithSite_Impl, IOleWindow, IOleWindow_Impl,
 };
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IInitializeWithStream, IInitializeWithStream_Impl,
@@ -65,7 +66,7 @@ use crate::{alog, archive, decode, limits, settings, stream::ComStreamReader};
 
 use gallery::Gallery;
 use loader::{Input, MarshalledStream};
-use render::CachedBitmap;
+use render::{CachedBitmap, Colors};
 
 // =============================================================================
 // CLSID + class factory
@@ -148,6 +149,8 @@ pub struct ArcThumbPreviewHandler {
     /// The list of images, for an archive that has several. While it is
     /// set, `source` and `cache` belong to the image opened from it.
     gallery: RefCell<Option<Gallery>>,
+    /// The colours to draw with, looked up for every file.
+    colors: Cell<Colors>,
 }
 
 // SAFETY: `#[implement]` requires `Send + Sync`, but the fields below are
@@ -322,6 +325,7 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             *self.source.borrow_mut() = None;
             *self.cache.borrow_mut() = None;
             *self.gallery.borrow_mut() = None;
+            self.colors.set(Colors::current());
             let child = self.child_hwnd.get();
             if !child.is_invalid() {
                 gallery::update_scroll_bar(child, self);
@@ -468,16 +472,35 @@ impl ArcThumbPreviewHandler_Impl {
             None => Input::Stream(MarshalledStream::new(stream)?),
         };
         let window = self.ensure_child_window()?;
-        let gallery = Gallery::new(window, input, settings, total, first_index, &first);
+        let gallery = Gallery::new(
+            window,
+            input,
+            settings,
+            total,
+            first_index,
+            &first,
+            self.colors.get(),
+        );
         *self.gallery.borrow_mut() = Some(gallery);
         gallery::update_scroll_bar(window, self);
         Ok(true)
+    }
+
+    /// Windows draws the scroll bar and has a dark version of it.
+    fn theme_scroll_bar(&self, child: HWND) {
+        let theme = if self.colors.get().is_dark() {
+            w!("DarkMode_Explorer")
+        } else {
+            w!("Explorer")
+        };
+        let _ = unsafe { SetWindowTheme(child, theme, None) };
     }
 
     fn ensure_child_window(&self) -> Result<HWND> {
         if self.child_hwnd.get().is_invalid() {
             self.create_child_window()?;
         }
+        self.theme_scroll_bar(self.child_hwnd.get());
         Ok(self.child_hwnd.get())
     }
 

@@ -4,13 +4,13 @@
 //! provides the images.
 
 use image::DynamicImage;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_WINDOWTEXT, CreateFontW, CreatePen,
-    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL, GetSysColor, HDC, HGDIOBJ,
-    IntersectClipRect, InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL, HDC, HGDIOBJ, IntersectClipRect,
+    InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::ArcThumbPreviewHandler;
 use super::layout::{Grid, Rect, Single, crop, px};
 use super::loader::{Input, Loaded, Loader, WM_LOADED, shrink};
-use super::render::{CachedBitmap, client_rect, fill, fit_inside, system_window_rgb, to_win32};
+use super::render::{CachedBitmap, Colors, client_rect, colorref, fill, fit_inside, to_win32};
 use super::text::Text;
 use crate::limits;
 use crate::settings::{PreviewLayout, Settings};
@@ -82,6 +82,7 @@ impl Gallery {
         total: usize,
         first_index: usize,
         first: &DynamicImage,
+        colors: Colors,
     ) -> Self {
         let shown = total.min(limits::MAX_PREVIEW_IMAGES);
         let mut tiles: Vec<Tile> = (0..shown).map(|_| Tile::Loading).collect();
@@ -93,7 +94,9 @@ impl Gallery {
         } else {
             shrink(first).ok()
         };
-        tiles[first_index] = first.and_then(CachedBitmap::new).into();
+        tiles[first_index] = first
+            .and_then(|image| CachedBitmap::new(image, colors.background))
+            .into();
         let todo = (first_index + 1..shown).collect();
         Self {
             layout: settings.preview_layout,
@@ -149,7 +152,7 @@ impl Gallery {
             .map(Target::Image)
     }
 
-    pub fn paint(&self, hwnd: HWND, hdc: HDC, client: Rect) {
+    pub fn paint(&self, hwnd: HWND, hdc: HDC, client: Rect, colors: Colors) {
         let dpi = dpi(hwnd);
         let saved = unsafe { SaveDC(hdc) };
         let font = unsafe {
@@ -173,11 +176,13 @@ impl Gallery {
         unsafe {
             SelectObject(hdc, HGDIOBJ(font.0));
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+            SetTextColor(hdc, colorref(colors.text));
         }
         match self.open {
-            Some((index, failed)) => self.paint_single(hwnd, hdc, client, dpi, index, failed),
-            None => self.paint_grid(hwnd, hdc, dpi),
+            Some((index, failed)) => {
+                self.paint_single(hdc, single(hwnd, client), dpi, colors, index, failed)
+            }
+            None => self.paint_grid(hwnd, hdc, dpi, colors),
         }
         unsafe {
             let _ = RestoreDC(hdc, saved);
@@ -185,9 +190,9 @@ impl Gallery {
         }
     }
 
-    fn paint_grid(&self, hwnd: HWND, hdc: HDC, dpi: u32) {
+    fn paint_grid(&self, hwnd: HWND, hdc: HDC, dpi: u32, colors: Colors) {
         let grid = self.grid(hwnd);
-        let placeholder = shade(10);
+        let placeholder = colors.shade(10);
         unsafe { SaveDC(hdc) };
         unsafe { IntersectClipRect(hdc, 0, 0, grid.footer.w * 2, grid.view) };
         for index in grid.visible(self.scroll) {
@@ -207,7 +212,7 @@ impl Gallery {
                     let m = cell.w.min(cell.h) * 2 / 5;
                     let (cx, cy) = (cell.x + cell.w / 2, cell.y + cell.h / 2);
                     let r = (cell.w.min(cell.h) - 2 * m) / 2;
-                    let color = shade(45);
+                    let color = colors.shade(45);
                     line(hdc, dpi, color, &[(cx - r, cy - r), (cx + r, cy + r)]);
                     line(hdc, dpi, color, &[(cx + r, cy - r), (cx - r, cy + r)]);
                 }
@@ -225,7 +230,7 @@ impl Gallery {
                 w: footer.w * 2,
                 ..footer
             },
-            shade(20),
+            colors.shade(20),
         );
         footer.x += px(10, dpi);
         footer.w -= px(20, dpi);
@@ -242,14 +247,13 @@ impl Gallery {
     /// by `render` once it is loaded; until then its tile stands in.
     fn paint_single(
         &self,
-        hwnd: HWND,
         hdc: HDC,
-        client: Rect,
+        single: Single,
         dpi: u32,
+        colors: Colors,
         index: usize,
         failed: bool,
     ) {
-        let single = single(hwnd, client);
         if failed {
             draw_text(hdc, self.text.unreadable(), single.image, DT_CENTER);
         } else if let Tile::Ready(bitmap) = &self.tiles[index] {
@@ -259,16 +263,16 @@ impl Gallery {
             draw_text(hdc, self.text.loading(), single.image, DT_CENTER);
         }
 
-        let text_color = shade(100);
+        let text_color = colors.shade(100);
         let frame = |area: Rect| {
-            fill(hdc, area, shade(25));
+            fill(hdc, area, colors.shade(25));
             let inner = Rect {
                 x: area.x + 1,
                 y: area.y + 1,
                 w: area.w - 2,
                 h: area.h - 2,
             };
-            fill(hdc, inner, system_window_rgb());
+            fill(hdc, inner, colors.background);
         };
         // A chevron pointing left (-1) or right (1), centred at (x, y).
         let chevron = |x: i32, y: i32, direction: i32| {
@@ -293,7 +297,7 @@ impl Gallery {
         };
         draw_text(hdc, self.text.back(), label, DT_LEFT);
 
-        fill(hdc, Rect { h: 1, ..single.bar }, shade(20));
+        fill(hdc, Rect { h: 1, ..single.bar }, colors.shade(20));
         for (area, direction) in [(single.previous, -1), (single.next, 1)] {
             frame(area);
             chevron(area.x + area.w / 2, area.y + area.h / 2, direction);
@@ -332,27 +336,16 @@ fn centred(w: i32, h: i32, area: Rect) -> Rect {
     }
 }
 
-/// `percent` of the way from the window colour to its text colour, so
-/// that it also works with a dark or high-contrast theme.
-fn shade(percent: u32) -> [u8; 3] {
-    let window = system_window_rgb();
-    let text = unsafe { GetSysColor(COLOR_WINDOWTEXT) }.to_le_bytes();
-    std::array::from_fn(|i| {
-        ((u32::from(window[i]) * (100 - percent) + u32::from(text[i]) * percent) / 100) as u8
-    })
-}
-
 fn draw_text(hdc: HDC, text: &str, area: Rect, align: DRAW_TEXT_FORMAT) {
     let mut text: Vec<u16> = text.encode_utf16().collect();
     let format = align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     unsafe { DrawTextW(hdc, &mut text, &mut to_win32(area), format) };
 }
 
-fn line(hdc: HDC, dpi: u32, [r, g, b]: [u8; 3], points: &[(i32, i32)]) {
+fn line(hdc: HDC, dpi: u32, color: [u8; 3], points: &[(i32, i32)]) {
     let points: Vec<POINT> = points.iter().map(|&(x, y)| POINT { x, y }).collect();
     unsafe {
-        let color = COLORREF(u32::from_le_bytes([r, g, b, 0]));
-        let pen = CreatePen(PS_SOLID, px(2, dpi).max(1), color);
+        let pen = CreatePen(PS_SOLID, px(2, dpi).max(1), colorref(color));
         let old = SelectObject(hdc, HGDIOBJ(pen.0));
         let _ = Polyline(hdc, &points);
         SelectObject(hdc, old);
@@ -573,10 +566,13 @@ fn take_loaded(hwnd: HWND, this: &ArcThumbPreviewHandler) {
     let Some(gallery) = gallery.as_mut() else {
         return;
     };
+    let background = this.colors.get().background;
     for loaded in gallery.loader.take() {
         match loaded {
             Loaded::Tile(index, image) => {
-                gallery.tiles[index] = image.and_then(CachedBitmap::new).into();
+                gallery.tiles[index] = image
+                    .and_then(|image| CachedBitmap::new(image, background))
+                    .into();
             }
             // Unless the user has moved on.
             Loaded::Large(index, image) if gallery.open == Some((index, false)) => match image {
