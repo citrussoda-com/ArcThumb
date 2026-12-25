@@ -228,6 +228,8 @@ If you change `assets/icon.png`, run `cargo run --example make_icon` to rebuild 
 
 ## Troubleshooting
 
+Start with the **Diagnosis** tab of the configuration GUI (Start menu → ArcThumb Configuration). It checks ArcThumb's registration, file types another program has taken over, the preview pane and Windows' own thumbnail setting, and offers a repair where there is one. If only some files are affected, choose one there: ArcThumb makes its thumbnail on the spot and tells you if Windows blocks its preview because it was downloaded from the internet. **Copy result** gives you a summary to paste into a bug report.
+
 ### Thumbnails don't update after installing
 
 Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a folder of archives before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:

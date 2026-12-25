@@ -38,6 +38,9 @@ pub enum ApplyAction {
     /// first when present, so a registry-write failure aborts before
     /// shell registrations are touched.
     SaveSettings(Settings),
+    /// Write the thumbnail provider's own registration again. Only the
+    /// diagnosis tab asks for this.
+    RegisterProvider,
     /// Enable one extension: bind the thumbnail provider, and the
     /// preview handler too while the preview pane is switched on.
     RegisterExtension(&'static str),
@@ -63,14 +66,19 @@ impl ApplyAction {
 /// Token for the preview-pane switch in [`shell_actions_to_args`].
 const PREVIEW_TOKEN: &str = "preview";
 
+/// Token for [`ApplyAction::RegisterProvider`]. There is no `-` form.
+const PROVIDER_TOKEN: &str = "provider";
+
 /// Encode shell actions as command-line tokens for the elevated copy
 /// of this exe: `+.zip` / `-.zip` to bind or unbind an extension,
-/// `+preview` / `-preview` for the preview pane. `SaveSettings` has no
+/// `+preview` / `-preview` for the preview pane, `+provider` to repair
+/// the provider's registration. `SaveSettings` has no
 /// token and is skipped.
 pub fn shell_actions_to_args(plan: &[ApplyAction]) -> Vec<String> {
     plan.iter()
         .filter_map(|action| match action {
             ApplyAction::SaveSettings(_) => None,
+            ApplyAction::RegisterProvider => Some(format!("+{PROVIDER_TOKEN}")),
             ApplyAction::RegisterExtension(ext) => Some(format!("+{ext}")),
             ApplyAction::UnregisterExtension(ext) => Some(format!("-{ext}")),
             ApplyAction::EnablePreview => Some(format!("+{PREVIEW_TOKEN}")),
@@ -98,6 +106,9 @@ pub fn shell_actions_from_args(args: &[String]) -> Option<Vec<ApplyAction>> {
                 } else {
                     ApplyAction::DisablePreview
                 });
+            }
+            if name == PROVIDER_TOKEN {
+                return enable.then_some(ApplyAction::RegisterProvider);
             }
             let ext = registry::EXTENSIONS.iter().copied().find(|&e| e == name)?;
             Some(if enable {
@@ -152,6 +163,8 @@ pub struct ApplyOutcome {
     /// Extensions whose register/unregister call failed. Per-action
     /// failures are recorded but don't stop the rest of the plan.
     pub failed_extensions: Vec<&'static str>,
+    /// `Some(error_text)` iff `RegisterProvider` failed.
+    pub provider_error: Option<String>,
     /// `Some(error_text)` iff the preview-pane toggle failed.
     pub preview_error: Option<String>,
     /// `true` iff at least one shell registration was actually
@@ -163,6 +176,7 @@ pub struct ApplyOutcome {
 impl ApplyOutcome {
     pub fn is_ok(&self) -> bool {
         self.settings_save_error.is_none()
+            && self.provider_error.is_none()
             && self.failed_extensions.is_empty()
             && self.preview_error.is_none()
     }
@@ -173,6 +187,7 @@ impl ApplyOutcome {
 /// recording mock so they can assert on the calls.
 pub trait RegistryOps {
     fn save_settings(&self, settings: &Settings) -> std::io::Result<()>;
+    fn register_provider(&self) -> std::io::Result<()>;
     fn register_extension(&self, ext: &'static str) -> std::io::Result<()>;
     fn unregister_extension(&self, ext: &'static str) -> std::io::Result<()>;
     fn enable_preview(&self) -> std::io::Result<()>;
@@ -202,6 +217,11 @@ impl RegistryOps for RealRegistryOps {
         // Settings stay in HKCU regardless of install scope: a
         // machine-wide install still has per-user UI preferences.
         settings.save_to_registry()
+    }
+
+    fn register_provider(&self) -> std::io::Result<()> {
+        let dll = dll_path::resolve_dll_path().map_err(std::io::Error::other)?;
+        registry::register_clsid(self.scope, &dll)
     }
 
     // An extension's checkbox covers both handlers: the preview pane
@@ -275,6 +295,13 @@ pub fn apply_plan(plan: &[ApplyAction], ops: &dyn RegistryOps) -> ApplyOutcome {
                     return out;
                 }
             }
+            ApplyAction::RegisterProvider => {
+                if let Err(e) = ops.register_provider() {
+                    out.provider_error = Some(e.to_string());
+                } else {
+                    out.shell_state_changed = true;
+                }
+            }
             ApplyAction::RegisterExtension(ext) => {
                 if ops.register_extension(ext).is_err() {
                     out.failed_extensions.push(ext);
@@ -327,9 +354,13 @@ mod tests {
             ApplyAction::UnregisterExtension(".azw3"),
             ApplyAction::EnablePreview,
             ApplyAction::DisablePreview,
+            ApplyAction::RegisterProvider,
         ];
         let args = shell_actions_to_args(&plan);
-        assert_eq!(args, ["+.zip", "-.azw3", "+preview", "-preview"]);
+        assert_eq!(
+            args,
+            ["+.zip", "-.azw3", "+preview", "-preview", "+provider"]
+        );
         // Settings are saved by the GUI itself and never cross over.
         assert_eq!(shell_actions_from_args(&args).unwrap(), plan[1..].to_vec());
     }
@@ -355,6 +386,7 @@ mod tests {
             "+.exe",
             "+zip",
             "*preview",
+            "-provider",
             "+preview ",
             "+.ZIP",
         ] {
@@ -560,6 +592,9 @@ mod tests {
         fn save_settings(&self, _settings: &Settings) -> std::io::Result<()> {
             self.record("save_settings".into())
         }
+        fn register_provider(&self) -> std::io::Result<()> {
+            self.record("register_provider".into())
+        }
         fn register_extension(&self, ext: &'static str) -> std::io::Result<()> {
             self.record(format!("register_extension:{ext}"))
         }
@@ -640,6 +675,16 @@ mod tests {
         // .zip and .rar succeeded, so shell state did change.
         assert!(outcome.shell_state_changed);
         assert!(*ops.notify_called.borrow());
+    }
+
+    #[test]
+    fn apply_plan_records_provider_error() {
+        let plan = vec![ApplyAction::RegisterProvider];
+        let ops = MockRegistryOps::default().fail_on("register_provider");
+        let outcome = apply_plan(&plan, &ops);
+        assert!(!outcome.is_ok());
+        assert!(outcome.provider_error.is_some());
+        assert!(!*ops.notify_called.borrow());
     }
 
     #[test]

@@ -51,6 +51,7 @@ use windows::core::{BOOL, HSTRING, IUnknown, Interface, Result, w};
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
+use arcthumb::association::{HandlerType, active_handler, handler_name};
 use arcthumb::registry::{self, Scope};
 use arcthumb::settings::{CoverMode, Settings};
 
@@ -500,6 +501,67 @@ fn windows_of(pid: u32) -> Vec<(String, String)> {
 // =============================================================================
 
 /// The release build, packed and installed the way users get it.
+/// The settings window asks Windows which handler it uses for a type.
+/// Checks the answers with ArcThumb in place and with another program's
+/// handler, bound to the extension or to the file type's ProgID.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn windows_reports_the_handler_in_use() {
+    const OTHER: &str = "{A7C0DE00-1111-4222-8333-44445555AAAA}";
+    const PROGID: &str = "ArcThumbE2E.Other";
+    const IID: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+    let classes = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"Software\Classes", winreg::enums::KEY_ALL_ACCESS)
+        .expect("open HKLM classes");
+
+    let _registered = Registered::new();
+    for ext in registry::EXTENSIONS {
+        for (handler, clsid) in [
+            (HandlerType::Thumbnail, registry::CLSID_STR),
+            (HandlerType::Preview, registry::PREVIEW_CLSID_STR),
+        ] {
+            let active = active_handler(ext, handler).unwrap_or_default();
+            assert!(
+                active.eq_ignore_ascii_case(clsid),
+                "{ext} {handler:?}: {active:?}"
+            );
+        }
+    }
+
+    let (class, _) = classes.create_subkey(format!("CLSID\\{OTHER}")).unwrap();
+    class.set_value("", &"Other Viewer").unwrap();
+    assert_eq!(handler_name(OTHER).as_deref(), Some("Other Viewer"));
+
+    // Another program takes the slot of the extension.
+    let slot = format!(r".cb7\ShellEx\{IID}");
+    let (key, _) = classes.create_subkey(&slot).unwrap();
+    key.set_value("", &OTHER).unwrap();
+    let by_extension = active_handler(".cb7", HandlerType::Thumbnail);
+    key.set_value("", &registry::CLSID_STR).unwrap();
+
+    // Another program binds the ProgID instead. ArcThumb's slot stays.
+    let (progid, _) = classes
+        .create_subkey(format!(r"{PROGID}\ShellEx\{IID}"))
+        .unwrap();
+    progid.set_value("", &OTHER).unwrap();
+    let (ext, _) = classes.create_subkey(".cbt").unwrap();
+    let previous = ext.get_value::<String, _>("").ok();
+    ext.set_value("", &PROGID).unwrap();
+    let by_progid = active_handler(".cbt", HandlerType::Thumbnail);
+
+    match previous {
+        Some(previous) => ext.set_value("", &previous).unwrap(),
+        None => ext.delete_value("").unwrap(),
+    }
+    classes.delete_subkey_all(PROGID).unwrap();
+    classes
+        .delete_subkey_all(format!("CLSID\\{OTHER}"))
+        .unwrap();
+
+    assert_eq!(by_extension.as_deref(), Some(OTHER));
+    assert_eq!(by_progid.as_deref(), Some(OTHER));
+}
+
 #[test]
 #[ignore = "installs and uninstalls ArcThumb"]
 fn installer_installs_upgrades_and_uninstalls() {

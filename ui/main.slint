@@ -35,6 +35,7 @@ import {
     ComboBox,
     GroupBox,
     HorizontalBox,
+    Palette,
     ScrollView,
     TabWidget,
     VerticalBox,
@@ -47,6 +48,17 @@ import {
 export struct ExtensionEntry {
     name: string,
     enabled: bool,
+    // Another program holds this file type. Only the Files tab shows it.
+    in_use: bool,
+}
+
+// One line of the diagnosis tab. An empty `button` means there is
+// nothing to click. Built by `diagnosis_view.rs`.
+export struct DiagnosisRow {
+    problem: bool,
+    title: string,
+    detail: string,
+    button: string,
 }
 
 // Strings the Rust side needs as plain text: titles and bodies of the
@@ -74,6 +86,62 @@ export global Texts {
     pure public function update_up_to_date(version: string) -> string {
         return @tr("You're on the latest version (v{}).", version);
     }
+
+    // ---- Diagnosis tab ------------------------------------------
+    out property <string> diag_core: @tr("ArcThumb program");
+    out property <string> diag_registered: @tr("Registered correctly.");
+    out property <string> diag_not_registered: @tr("Not registered with Windows.");
+    pure public function diag_dll_gone(path: string) -> string {
+        return @tr("The registered file is missing: {}", path);
+    }
+    out property <string> diag_register: @tr("Register again");
+
+    out property <string> diag_thumbnails: @tr("Thumbnails");
+    pure public function diag_all_used(count: int) -> string {
+        return @tr("ArcThumb is used for every enabled file type ({}).", count);
+    }
+    out property <string> diag_all_off: @tr("No file type is enabled. Choose some in the Files tab.");
+    // {0} is a list such as ".cbr, .cb7", {1} is a program's name.
+    pure public function diag_in_use(types: string, program: string) -> string {
+        return @tr("{0}: in use by \"{1}\".", types, program);
+    }
+    // Same, but ArcThumb can't take the types over by itself.
+    pure public function diag_overridden(types: string, program: string) -> string {
+        return @tr("{0}: Windows prefers \"{1}\". Turn this feature off in that program.", types, program);
+    }
+    out property <string> diag_unknown_program: @tr("another program");
+    out property <string> diag_switch: @tr("Switch to ArcThumb");
+
+    out property <string> diag_preview: @tr("Preview");
+    out property <string> diag_preview_off: @tr("Turned off in the Display tab.");
+    out property <string> diag_preview_broken: @tr("Not fully registered with Windows.");
+
+    out property <string> diag_windows: @tr("Windows settings");
+    out property <string> diag_windows_ok: @tr("Windows is set to show thumbnails.");
+    out property <string> diag_windows_icons_only: @tr("Windows is set to always show icons, never thumbnails.");
+    out property <string> diag_windows_policy: @tr("A policy on this PC turns thumbnails off. Ask its administrator.");
+    out property <string> diag_show_thumbnails: @tr("Show thumbnails");
+
+    pure public function diag_used(type: string) -> string {
+        return @tr("ArcThumb is used for {} files.", type);
+    }
+    pure public function diag_unsupported(type: string) -> string {
+        return @tr("ArcThumb does not support this file type ({}).", type);
+    }
+    pure public function diag_type_off(type: string) -> string {
+        return @tr("{} is turned off in the Files tab.", type);
+    }
+    out property <string> diag_turn_on: @tr("Turn on");
+    out property <string> diag_blocked: @tr("Windows blocks the preview because this file came from the internet. Unblock it only if you trust the source.");
+    out property <string> diag_unblock: @tr("Unblock");
+
+    // File type names in the "Choose a file" dialog.
+    out property <string> diag_filter_supported: @tr("Supported files");
+    out property <string> diag_filter_all: @tr("All files");
+
+    out property <string> error_unblock: @tr("Could not unblock the file.");
+    out property <string> error_windows_setting: @tr("Could not change the Windows setting.");
+    out property <string> error_copy: @tr("Could not copy to the clipboard.");
 
     // The support page opened from Help → Support and from the
     // post-update prompt. This is the only donation URL baked into
@@ -107,6 +175,60 @@ component RegenHint inherits Text {
     vertical-stretch: 0;
     wrap: word-wrap;
     opacity: 0.7;
+}
+
+// The rows of the diagnosis tab, divided by thin lines.
+component DiagnosisList inherits VerticalLayout {
+    in property <[DiagnosisRow]> rows;
+    callback fix(int);
+
+    spacing: 8px;
+    vertical-stretch: 0;
+    for entry[i] in root.rows: VerticalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        Rectangle {
+            height: 1px;
+            background: Palette.border;
+            opacity: 0.5;
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Image {
+                    width: 18px;
+                    height: 18px;
+                    source: entry.problem ? @image-url("../assets/ui/warning.svg") : @image-url("../assets/ui/ok.svg");
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: entry.title;
+                    font-weight: 700;
+                }
+                Text {
+                    text: entry.detail;
+                    wrap: word-wrap;
+                }
+            }
+            if entry.button != "": VerticalLayout {
+                alignment: center;
+                Button {
+                    text: entry.button;
+                    clicked => { root.fix(i); }
+                }
+            }
+        }
+    }
+    Rectangle {
+        height: 1px;
+        background: Palette.border;
+            opacity: 0.5;
+    }
 }
 
 export component MainWindow inherits Window {
@@ -163,7 +285,26 @@ export component MainWindow inherits Window {
     // `locale::LanguageChoice` on the Rust side.
     in-out property <int> language_index;
 
+    // Diagnosis: which types of the Files tab another program holds.
+    // Empty when there are none.
+    in property <string> types_in_use;
+    in property <[DiagnosisRow]> diagnosis_rows;
+    in property <int> diagnosis_problems;
+    in-out property <bool> diagnosis_copied;
+    // The file picked in the diagnosis tab. Empty: show the overview.
+    in-out property <string> checked_file;
+    in property <[DiagnosisRow]> checked_file_rows;
+    in property <image> checked_file_thumbnail;
+    // 0 = still working, 1 = made a thumbnail, 2 = could not.
+    in property <int> checked_file_state;
+
     // ---- Callbacks ----------------------------------------------
+    callback diagnose_clicked();
+    callback copy_diagnosis_clicked();
+    // The button of the row at this index.
+    callback diagnosis_fix_clicked(int);
+    callback pick_file_clicked();
+    callback checked_file_fix_clicked(int);
     callback ok_clicked();
     callback cancel_clicked();
     callback apply_clicked();
@@ -241,15 +382,51 @@ export component MainWindow inherits Window {
                         // returns a float from `int / int`.
                         GridLayout {
                             spacing: 8px;
-                            for entry[i] in root.extensions: CheckBox {
+                            for entry[i] in root.extensions: HorizontalLayout {
                                 row: Math.floor(i / 6);
                                 col: Math.mod(i, 6);
-                                vertical-stretch: 0;
-                                text: entry.name;
-                                checked: entry.enabled;
-                                toggled => {
-                                    root.toggle_extension(i);
+                                spacing: 4px;
+                                CheckBox {
+                                    vertical-stretch: 0;
+                                    text: entry.name;
+                                    checked: entry.enabled;
+                                    toggled => {
+                                        root.toggle_extension(i);
+                                    }
                                 }
+                                if entry.in_use: VerticalLayout {
+                                    alignment: center;
+                                    Image {
+                                        width: 14px;
+                                        height: 14px;
+                                        source: @image-url("../assets/ui/warning.svg");
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+
+                    if root.types_in_use != "": HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        VerticalLayout {
+                            Image {
+                                width: 18px;
+                                height: 18px;
+                                source: @image-url("../assets/ui/warning.svg");
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Text {
+                                text: root.types_in_use;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: @tr("Tick a type and choose Apply to switch it to ArcThumb.");
+                                wrap: word-wrap;
                             }
                         }
                     }
@@ -396,6 +573,125 @@ export component MainWindow inherits Window {
                                 current-index <=> root.language_index;
                             }
                             RegenHint { text: @tr("A language change shows up the next time you open this window."); }
+                        }
+                    }
+                }
+            }
+
+            Tab {
+                title: @tr("Diagnosis");
+                TabPage {
+                    if root.checked_file == "": VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                font-size: 16px;
+                                font-weight: 700;
+                                wrap: word-wrap;
+                                text: root.diagnosis_problems == 0 ? @tr("No problems found") : @tr("Problems found: {}", root.diagnosis_problems);
+                            }
+                            Button {
+                                text: root.diagnosis_copied ? @tr("Copied") : @tr("Copy result");
+                                clicked => { root.copy_diagnosis_clicked(); }
+                            }
+                            Button {
+                                text: @tr("Check again");
+                                clicked => { root.diagnose_clicked(); }
+                            }
+                        }
+                        DiagnosisList {
+                            rows: root.diagnosis_rows;
+                            fix(i) => { root.diagnosis_fix_clicked(i); }
+                        }
+                        if root.diagnosis_problems == 0: Text {
+                            wrap: word-wrap;
+                            text: @tr("If thumbnails are still missing, Windows may be remembering an old result. Try Regenerate thumbnails at the bottom left.");
+                        }
+                        GroupBox {
+                            vertical-stretch: 0;
+                            title: @tr("Only some files don't show up?");
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                    text: @tr("Choose one of them to find out why.");
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("Choose a file...");
+                                        clicked => { root.pick_file_clicked(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.checked_file != "": VerticalLayout {
+                        vertical-stretch: 0;
+                        spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                font-size: 16px;
+                                font-weight: 700;
+                                overflow: elide;
+                                text: root.checked_file;
+                            }
+                            Button {
+                                text: @tr("Another file...");
+                                clicked => { root.pick_file_clicked(); }
+                            }
+                            Button {
+                                text: @tr("Back");
+                                clicked => { root.checked_file = ""; }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 16px;
+                            Rectangle {
+                                width: 112px;
+                                height: 112px;
+                                border-width: 1px;
+                                border-color: Palette.border;
+                                if root.checked_file_state == 1: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    image-fit: contain;
+                                    source: root.checked_file_thumbnail;
+                                }
+                                if root.checked_file_state == 2: Image {
+                                    width: 32px;
+                                    height: 32px;
+                                    source: @image-url("../assets/ui/warning.svg");
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    font-weight: 700;
+                                    text: @tr("Thumbnail made by ArcThumb");
+                                }
+                                Text {
+                                    wrap: word-wrap;
+                                    text: root.checked_file_state == 0 ? @tr("Working...")
+                                        : root.checked_file_state == 1 ? @tr("This file is fine. If Explorer does not show the thumbnail, try Regenerate thumbnails at the bottom left.")
+                                        : @tr("ArcThumb could not make a thumbnail. The file may be password-protected or damaged, or hold no image that your settings allow.");
+                                }
+                            }
+                        }
+                        DiagnosisList {
+                            rows: root.checked_file_rows;
+                            fix(i) => { root.checked_file_fix_clicked(i); }
                         }
                     }
                 }
