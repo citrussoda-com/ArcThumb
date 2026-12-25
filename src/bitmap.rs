@@ -2,13 +2,15 @@
 //!
 //! `from_rgba` converts an `image::RgbaImage` (straight RGBA) into a
 //! top-down 32bpp DIB section with premultiplied BGRA — the format
-//! Explorer wants when we return `WTSAT_ARGB`.
+//! Explorer wants when we return `WTSAT_ARGB`. `to_rgba` goes the other
+//! way.
 
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, HBITMAP,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, GetDC,
+    GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC,
 };
 use windows::core::{Error, Result};
 
@@ -59,6 +61,80 @@ pub fn from_rgba(img: &image::RgbaImage) -> Result<HBITMAP> {
     Ok(hbmp)
 }
 
+/// How the alpha channel of a bitmap relates to its colours.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Alpha {
+    /// Colours are stored as they are, as in icons.
+    Straight,
+    /// Colours are already multiplied by alpha, as in the bitmaps the
+    /// shell hands out.
+    Premultiplied,
+}
+
+/// Read a bitmap that Windows gave us. The caller keeps ownership.
+///
+/// A bitmap whose alpha is zero everywhere has no alpha channel and is
+/// taken as opaque.
+pub fn to_rgba(hbmp: HBITMAP, alpha: Alpha) -> Option<image::RgbaImage> {
+    let mut size = BITMAP::default();
+    let read = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbmp.0),
+            size_of::<BITMAP>() as i32,
+            Some((&raw mut size).cast()),
+        )
+    };
+    if read == 0 {
+        return None;
+    }
+    let width = u32::try_from(size.bmWidth).ok()?;
+    let height = size.bmHeight.unsigned_abs();
+    if width == 0 || height == 0 {
+        return None;
+    }
+
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = size.bmWidth;
+    bi.bmiHeader.biHeight = -i32::try_from(height).ok()?; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let lines = unsafe {
+        let dc = GetDC(None);
+        let lines = GetDIBits(
+            dc,
+            hbmp,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, dc);
+        lines
+    };
+    if lines.unsigned_abs() != height {
+        return None;
+    }
+
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    let opaque = chunks.iter().all(|px| px[3] == 0);
+    for px in chunks {
+        px.swap(0, 2); // BGRA → RGBA
+        if opaque {
+            px[3] = 255;
+        } else if alpha == Alpha::Premultiplied && px[3] != 0 {
+            let a = u32::from(px[3]);
+            for c in &mut px[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(width, height, pixels)
+}
+
 /// Composite `img` onto an opaque `background` (RGB), leaving every
 /// pixel fully opaque.
 ///
@@ -89,7 +165,7 @@ fn premul(c: u8, a: u8) -> u8 {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
-    use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HGDIOBJ};
+    use windows::Win32::Graphics::Gdi::DeleteObject;
 
     /// Helper: build a tiny RgbaImage filled with the given pixel.
     fn solid(w: u32, h: u32, px: [u8; 4]) -> image::RgbaImage {
@@ -105,6 +181,34 @@ mod tests {
                 let _ = DeleteObject(HGDIOBJ(self.0.0));
             }
         }
+    }
+
+    #[test]
+    fn to_rgba_undoes_from_rgba() {
+        let img = ImageBuffer::from_fn(5, 3, |x, y| match (x, y) {
+            (0, 0) => Rgba([0, 0, 0, 0]),
+            (1, _) => Rgba([255, 0, 0, 128]),
+            _ => Rgba([x as u8 * 50, y as u8 * 100, 7, 255]),
+        });
+        let hbmp = OwnedHBitmap(from_rgba(&img).unwrap());
+        assert_eq!(to_rgba(hbmp.0, Alpha::Premultiplied).unwrap(), img);
+        // Read as straight, the half-transparent red stays halved.
+        let straight = to_rgba(hbmp.0, Alpha::Straight).unwrap();
+        assert_eq!(straight.get_pixel(1, 1), &Rgba([128, 0, 0, 128]));
+    }
+
+    #[test]
+    fn to_rgba_treats_zero_alpha_as_opaque() {
+        // from_rgba would premultiply the colours away, so check the
+        // alpha only.
+        let hbmp = OwnedHBitmap(from_rgba(&solid(2, 2, [9, 9, 9, 0])).unwrap());
+        let out = to_rgba(hbmp.0, Alpha::Premultiplied).unwrap();
+        assert!(out.pixels().all(|px| px.0[3] == 255));
+    }
+
+    #[test]
+    fn to_rgba_rejects_a_null_bitmap() {
+        assert!(to_rgba(HBITMAP::default(), Alpha::Straight).is_none());
     }
 
     #[test]

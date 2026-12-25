@@ -52,6 +52,10 @@ pub enum ApplyAction {
     EnablePreview,
     /// Unbind the preview handler everywhere and remove its CLSID.
     DisablePreview,
+    /// Register the folder thumbnail provider and bind it to folders.
+    EnableFolders,
+    /// Undo `EnableFolders`.
+    DisableFolders,
 }
 
 impl ApplyAction {
@@ -69,11 +73,14 @@ const PREVIEW_TOKEN: &str = "preview";
 /// Token for [`ApplyAction::RegisterProvider`]. There is no `-` form.
 const PROVIDER_TOKEN: &str = "provider";
 
+/// Token for the folder switch in [`shell_actions_to_args`].
+const FOLDERS_TOKEN: &str = "folders";
+
 /// Encode shell actions as command-line tokens for the elevated copy
 /// of this exe: `+.zip` / `-.zip` to bind or unbind an extension,
-/// `+preview` / `-preview` for the preview pane, `+provider` to repair
-/// the provider's registration. `SaveSettings` has no
-/// token and is skipped.
+/// `+preview` / `-preview` for the preview pane, `+folders` / `-folders`
+/// for folder thumbnails, `+provider` to repair the provider's
+/// registration. `SaveSettings` has no token and is skipped.
 pub fn shell_actions_to_args(plan: &[ApplyAction]) -> Vec<String> {
     plan.iter()
         .filter_map(|action| match action {
@@ -83,6 +90,8 @@ pub fn shell_actions_to_args(plan: &[ApplyAction]) -> Vec<String> {
             ApplyAction::UnregisterExtension(ext) => Some(format!("-{ext}")),
             ApplyAction::EnablePreview => Some(format!("+{PREVIEW_TOKEN}")),
             ApplyAction::DisablePreview => Some(format!("-{PREVIEW_TOKEN}")),
+            ApplyAction::EnableFolders => Some(format!("+{FOLDERS_TOKEN}")),
+            ApplyAction::DisableFolders => Some(format!("-{FOLDERS_TOKEN}")),
         })
         .collect()
 }
@@ -110,6 +119,13 @@ pub fn shell_actions_from_args(args: &[String]) -> Option<Vec<ApplyAction>> {
             if name == PROVIDER_TOKEN {
                 return enable.then_some(ApplyAction::RegisterProvider);
             }
+            if name == FOLDERS_TOKEN {
+                return Some(if enable {
+                    ApplyAction::EnableFolders
+                } else {
+                    ApplyAction::DisableFolders
+                });
+            }
             let ext = registry::EXTENSIONS.iter().copied().find(|&e| e == name)?;
             Some(if enable {
                 ApplyAction::RegisterExtension(ext)
@@ -128,6 +144,7 @@ pub fn compute_apply_plan(
     new_settings: Settings,
     new_ext_enabled: [bool; EXT_COUNT],
     new_preview_enabled: bool,
+    new_folders_enabled: bool,
 ) -> Vec<ApplyAction> {
     let mut actions = Vec::new();
 
@@ -149,6 +166,12 @@ pub fn compute_apply_plan(
         actions.push(ApplyAction::DisablePreview);
     }
 
+    if !old.folders_enabled && new_folders_enabled {
+        actions.push(ApplyAction::EnableFolders);
+    } else if old.folders_enabled && !new_folders_enabled {
+        actions.push(ApplyAction::DisableFolders);
+    }
+
     actions
 }
 
@@ -167,6 +190,8 @@ pub struct ApplyOutcome {
     pub provider_error: Option<String>,
     /// `Some(error_text)` iff the preview-pane toggle failed.
     pub preview_error: Option<String>,
+    /// `Some(error_text)` iff the folder toggle failed.
+    pub folders_error: Option<String>,
     /// `true` iff at least one shell registration was actually
     /// touched. Used to decide whether to call
     /// [`RegistryOps::notify_assoc_changed`] at the end.
@@ -179,6 +204,7 @@ impl ApplyOutcome {
             && self.provider_error.is_none()
             && self.failed_extensions.is_empty()
             && self.preview_error.is_none()
+            && self.folders_error.is_none()
     }
 }
 
@@ -192,6 +218,8 @@ pub trait RegistryOps {
     fn unregister_extension(&self, ext: &'static str) -> std::io::Result<()>;
     fn enable_preview(&self) -> std::io::Result<()>;
     fn disable_preview(&self) -> std::io::Result<()>;
+    fn enable_folders(&self) -> std::io::Result<()>;
+    fn disable_folders(&self) -> std::io::Result<()>;
     fn notify_assoc_changed(&self);
 }
 
@@ -272,6 +300,15 @@ impl RegistryOps for RealRegistryOps {
         }
     }
 
+    fn enable_folders(&self) -> std::io::Result<()> {
+        let dll = dll_path::resolve_dll_path().map_err(std::io::Error::other)?;
+        registry::register_folders(self.scope, &dll)
+    }
+
+    fn disable_folders(&self) -> std::io::Result<()> {
+        registry::unregister_folders(self.scope)
+    }
+
     fn notify_assoc_changed(&self) {
         registry::notify_assoc_changed();
     }
@@ -330,6 +367,20 @@ pub fn apply_plan(plan: &[ApplyAction], ops: &dyn RegistryOps) -> ApplyOutcome {
                     out.shell_state_changed = true;
                 }
             }
+            ApplyAction::EnableFolders => {
+                if let Err(e) = ops.enable_folders() {
+                    out.folders_error = Some(e.to_string());
+                } else {
+                    out.shell_state_changed = true;
+                }
+            }
+            ApplyAction::DisableFolders => {
+                if let Err(e) = ops.disable_folders() {
+                    out.folders_error = Some(e.to_string());
+                } else {
+                    out.shell_state_changed = true;
+                }
+            }
         }
     }
 
@@ -355,11 +406,21 @@ mod tests {
             ApplyAction::EnablePreview,
             ApplyAction::DisablePreview,
             ApplyAction::RegisterProvider,
+            ApplyAction::EnableFolders,
+            ApplyAction::DisableFolders,
         ];
         let args = shell_actions_to_args(&plan);
         assert_eq!(
             args,
-            ["+.zip", "-.azw3", "+preview", "-preview", "+provider"]
+            [
+                "+.zip",
+                "-.azw3",
+                "+preview",
+                "-preview",
+                "+provider",
+                "+folders",
+                "-folders"
+            ]
         );
         // Settings are saved by the GUI itself and never cross over.
         assert_eq!(shell_actions_from_args(&args).unwrap(), plan[1..].to_vec());
@@ -409,6 +470,8 @@ mod tests {
         assert!(ApplyAction::UnregisterExtension(".zip").touches_shell());
         assert!(ApplyAction::EnablePreview.touches_shell());
         assert!(ApplyAction::DisablePreview.touches_shell());
+        assert!(ApplyAction::EnableFolders.touches_shell());
+        assert!(ApplyAction::DisableFolders.touches_shell());
     }
 
     fn baseline_model() -> UiModel {
@@ -431,6 +494,7 @@ mod tests {
             scope: Scope::PerUser,
             ext_enabled: ext,
             preview_enabled: false,
+            folders_enabled: false,
         }
     }
 
@@ -444,6 +508,7 @@ mod tests {
             model.settings,
             model.ext_enabled,
             model.preview_enabled,
+            model.folders_enabled,
         );
         assert!(plan.is_empty());
     }
@@ -456,7 +521,7 @@ mod tests {
             cover_mode: CoverMode::Prefer,
             ..model.settings
         };
-        let plan = compute_apply_plan(&model, new_settings, model.ext_enabled, false);
+        let plan = compute_apply_plan(&model, new_settings, model.ext_enabled, false, false);
         assert_eq!(plan, vec![ApplyAction::SaveSettings(new_settings)]);
     }
 
@@ -468,7 +533,7 @@ mod tests {
             cover_mode: CoverMode::Only,
             ..model.settings
         };
-        let plan = compute_apply_plan(&model, new_settings, model.ext_enabled, false);
+        let plan = compute_apply_plan(&model, new_settings, model.ext_enabled, false, false);
         assert_eq!(plan, vec![ApplyAction::SaveSettings(new_settings)]);
     }
 
@@ -477,7 +542,7 @@ mod tests {
         let model = baseline_model();
         let mut new_ext = model.ext_enabled;
         new_ext[2] = true; // turn .rar on
-        let plan = compute_apply_plan(&model, model.settings, new_ext, false);
+        let plan = compute_apply_plan(&model, model.settings, new_ext, false, false);
         assert_eq!(
             plan,
             vec![ApplyAction::RegisterExtension(registry::EXTENSIONS[2])]
@@ -489,7 +554,7 @@ mod tests {
         let model = baseline_model();
         let mut new_ext = model.ext_enabled;
         new_ext[0] = false; // turn .zip off
-        let plan = compute_apply_plan(&model, model.settings, new_ext, false);
+        let plan = compute_apply_plan(&model, model.settings, new_ext, false, false);
         assert_eq!(
             plan,
             vec![ApplyAction::UnregisterExtension(registry::EXTENSIONS[0])]
@@ -502,7 +567,7 @@ mod tests {
         let mut new_ext = [false; EXT_COUNT];
         new_ext[3] = true; // .cbr
         new_ext[8] = true; // .epub
-        let plan = compute_apply_plan(&model, model.settings, new_ext, false);
+        let plan = compute_apply_plan(&model, model.settings, new_ext, false, false);
         // Baseline had .zip and .cbz on; turning everything except
         // .cbr and .epub off, then turning those two on, should emit
         // unregister .zip, unregister .cbz, register .cbr, register
@@ -521,7 +586,7 @@ mod tests {
     #[test]
     fn enabling_preview_emits_enable_preview() {
         let model = baseline_model();
-        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, true);
+        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, true, false);
         assert_eq!(plan, vec![ApplyAction::EnablePreview]);
     }
 
@@ -529,8 +594,18 @@ mod tests {
     fn disabling_preview_emits_disable_preview() {
         let mut model = baseline_model();
         model.preview_enabled = true;
-        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, false);
+        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, false, false);
         assert_eq!(plan, vec![ApplyAction::DisablePreview]);
+    }
+
+    #[test]
+    fn folder_switch_emits_its_own_action() {
+        let mut model = baseline_model();
+        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, false, true);
+        assert_eq!(plan, vec![ApplyAction::EnableFolders]);
+        model.folders_enabled = true;
+        let plan = compute_apply_plan(&model, model.settings, model.ext_enabled, false, false);
+        assert_eq!(plan, vec![ApplyAction::DisableFolders]);
     }
 
     #[test]
@@ -544,7 +619,7 @@ mod tests {
         let mut new_ext = model.ext_enabled;
         new_ext[0] = false; // disable .zip
         new_ext[8] = true; // enable .epub
-        let plan = compute_apply_plan(&model, new_settings, new_ext, true);
+        let plan = compute_apply_plan(&model, new_settings, new_ext, true, false);
 
         assert_eq!(plan.len(), 4);
         // Settings always come first.
@@ -606,6 +681,12 @@ mod tests {
         }
         fn disable_preview(&self) -> std::io::Result<()> {
             self.record("disable_preview".into())
+        }
+        fn enable_folders(&self) -> std::io::Result<()> {
+            self.record("enable_folders".into())
+        }
+        fn disable_folders(&self) -> std::io::Result<()> {
+            self.record("disable_folders".into())
         }
         fn notify_assoc_changed(&self) {
             *self.notify_called.borrow_mut() = true;
@@ -696,6 +777,21 @@ mod tests {
         assert!(outcome.preview_error.is_some());
         assert!(!outcome.shell_state_changed);
         assert!(!*ops.notify_called.borrow());
+    }
+
+    #[test]
+    fn apply_plan_records_folder_error() {
+        for (action, name) in [
+            (ApplyAction::EnableFolders, "enable_folders"),
+            (ApplyAction::DisableFolders, "disable_folders"),
+        ] {
+            let ok = apply_plan(std::slice::from_ref(&action), &MockRegistryOps::default());
+            assert!(ok.is_ok() && ok.shell_state_changed);
+            let failed = apply_plan(&[action], &MockRegistryOps::default().fail_on(name));
+            assert!(!failed.is_ok());
+            assert!(failed.folders_error.is_some());
+            assert!(!failed.shell_state_changed);
+        }
     }
 
     #[test]

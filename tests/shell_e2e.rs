@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE};
+use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetPixel,
     HBITMAP, HGDIOBJ, ReleaseDC,
@@ -36,6 +36,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT, COINIT_APARTMENTTHREADED,
     COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, STGM_READ,
 };
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
 use windows::Win32::UI::Shell::{
@@ -250,6 +251,28 @@ impl Drop for TempFile {
     }
 }
 
+/// A directory with the given files, deleted on drop. Unique per run for
+/// the same reason as [`TempFile`].
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str, files: &[(&str, &[u8])]) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("arcthumb-e2e-{}-dir-{name}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create directory");
+        for (file, bytes) in files {
+            std::fs::write(path.join(file), bytes).expect("write fixture");
+        }
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Run the real `arcthumb-config.exe`, as the installer does.
 fn arcthumb_config(args: &[&str]) {
     run(Path::new(env!("CARGO_BIN_EXE_arcthumb-config")), args);
@@ -286,6 +309,12 @@ fn assert_shows_cover(hbmp: HBITMAP, what: &str) {
 
 /// Read the colour at the centre of `hbmp`, then free it.
 fn centre_of(hbmp: HBITMAP, what: &str) -> [u8; 3] {
+    colour_at(hbmp, what, 0.5, 0.5)
+}
+
+/// Read the colour at a point of `hbmp`, given as fractions from the top
+/// left, then free it.
+fn colour_at(hbmp: HBITMAP, what: &str, x: f32, y: f32) -> [u8; 3] {
     const SIDE: usize = 256;
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -323,7 +352,9 @@ fn centre_of(hbmp: HBITMAP, what: &str) -> [u8; 3] {
         assert_eq!(lines as usize, height, "{what}: GetDIBits failed");
         (width, height)
     };
-    let at = (height / 2 * width + width / 2) * 4;
+    // The rows come bottom-up.
+    let row = height - 1 - (height as f32 * y) as usize;
+    let at = (row * width + (width as f32 * x) as usize) * 4;
     [pixels[at + 2], pixels[at + 1], pixels[at]]
 }
 
@@ -403,6 +434,22 @@ fn run_setup(scope: Scope) -> PathBuf {
         .unwrap_or_else(|| panic!("setup {mode} did not register the DLL"));
     assert!(dll.is_file(), "{} is not there", dll.display());
     dll.parent().expect("install folder").to_path_buf()
+}
+
+/// A DLL loaded into this process until dropped.
+struct Loaded(HMODULE);
+
+impl Loaded {
+    fn new(dll: &Path) -> Self {
+        let name = HSTRING::from(dll.as_os_str());
+        Self(unsafe { LoadLibraryW(&name) }.expect("load the installed DLL"))
+    }
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
 }
 
 /// The version shown under Settings > Apps.
@@ -585,8 +632,16 @@ fn installer_installs_upgrades_and_uninstalls() {
             Scope::PerUser => "user",
             Scope::PerMachine => "machine",
         };
-        run(&config, &["--apply-shell", scope_arg, "-.cbz"]);
+        assert!(registry::is_folders_enabled(scope), "{scope:?}");
+        run(&config, &["--apply-shell", scope_arg, "-.cbz", "-folders"]);
+        // Explorer has the DLL loaded for as long as it runs. That must
+        // stop neither the upgrade nor the uninstaller below.
+        let _in_use = Loaded::new(&dir.join("arcthumb.dll"));
         run_setup(scope);
+        assert!(
+            !registry::is_folders_enabled(scope),
+            "{scope:?}: the upgrade switched folders back on"
+        );
         assert!(
             !registry::is_extension_registered(scope, ".cbz"),
             "{scope:?}: the upgrade switched .cbz back on"
@@ -607,7 +662,9 @@ fn installer_installs_upgrades_and_uninstalls() {
             );
         }
 
+        run(&config, &["--apply-shell", scope_arg, "+folders"]);
         run_uninstaller(&dir);
+        assert!(!registry::is_folders_enabled(scope), "{scope:?}");
         assert!(
             !registry::is_clsid_registered(scope),
             "{scope:?}: CLSID left"
@@ -647,6 +704,50 @@ fn shell_shows_thumbnails() {
         let hbmp = shell_thumbnail(&file.0).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_shows_cover(hbmp, name);
     }
+}
+
+/// Windows puts pictures on folder icons, but not from archives it opens
+/// as folders. ArcThumb adds those and must not disturb the others.
+#[test]
+#[ignore = "changes the machine's shell registration"]
+fn folders_show_an_image_from_their_archives() {
+    let _com = Apartment::enter(COINIT_APARTMENTTHREADED);
+    // A point inside the picture and above the folder's front flap.
+    let picture = |dir: &Path, what: &str| {
+        let hbmp = shell_thumbnail(dir).unwrap_or_else(|e| panic!("{what}: {e}"));
+        colour_at(hbmp, what, 0.5, 0.35)
+    };
+    let zip = make_cbz();
+    let no_images = zip_of(&[("readme.txt", b"hello")]);
+    let page = png_of(PAGE_RGB);
+
+    // Control: Windows alone shows no picture here.
+    let control = TempDir::new("control", &[("a.zip", &zip)]);
+    let plain = picture(&control.0, "control");
+    assert!(!is_cover(plain), "got a picture without ArcThumb");
+
+    let _registered = Registered::new();
+    for (name, archive) in [
+        ("a.zip", &zip),
+        ("a.rar", &make_cbr()),
+        ("a.tar", &make_tar()),
+    ] {
+        let dir = TempDir::new(name, &[(name, archive), ("notes.txt", b"hello")]);
+        let rgb = picture(&dir.0, name);
+        assert!(is_cover(rgb), "{name}: {rgb:?}");
+    }
+
+    let dir = TempDir::new("second", &[("1.zip", &no_images), ("2.zip", &zip)]);
+    let rgb = picture(&dir.0, "second");
+    assert!(is_cover(rgb), "first archive without images: {rgb:?}");
+
+    // Everything else looks the way Windows draws it.
+    let dir = TempDir::new("mixed", &[("a.zip", &zip), ("b.png", &page)]);
+    let rgb = picture(&dir.0, "mixed");
+    assert!(is_close(rgb, PAGE_RGB), "picture next to the ZIP: {rgb:?}");
+    let dir = TempDir::new("empty-zip", &[("a.zip", &no_images)]);
+    let rgb = picture(&dir.0, "empty-zip");
+    assert!(is_close(rgb, plain), "no images: {rgb:?}, not {plain:?}");
 }
 
 /// The provider is registered as apartment-threaded. When a

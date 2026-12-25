@@ -454,16 +454,21 @@ impl Settings {
         self.rank_images(items).into_iter().next()
     }
 
+    /// Compare two file names in the order the user chose.
+    pub(crate) fn compare_names(&self, a: &str, b: &str) -> Ordering {
+        match self.sort_order {
+            SortOrder::Alphabetical => a.cmp(b),
+            SortOrder::Natural => natural_cmp(a, b),
+        }
+    }
+
     /// Order the candidates from best to worst, dropping the ones that
     /// must not be used at all. For backends that can only tell whether
     /// an entry is usable by looking at it: they take the first usable
     /// one instead of inspecting every entry up front.
     pub fn rank_images<T: ImageCandidate>(&self, mut items: Vec<T>) -> Vec<T> {
         items.retain(|t| !is_junk_entry(t.name()));
-        match self.sort_order {
-            SortOrder::Alphabetical => items.sort_by(|a, b| a.name().cmp(b.name())),
-            SortOrder::Natural => items.sort_by(|a, b| natural_cmp(a.name(), b.name())),
-        }
+        items.sort_by(|a, b| self.compare_names(a.name(), b.name()));
         match self.cover_mode {
             CoverMode::Ignore => {}
             // Stable, so both halves keep the order from above.
