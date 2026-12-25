@@ -70,6 +70,7 @@ impl ExtensionModel {
             .map(|(&name, &on)| ExtensionEntry {
                 name: SharedString::from(name),
                 enabled: on,
+                in_use: false,
             })
             .collect();
         Self {
@@ -118,6 +119,28 @@ impl ExtensionModel {
             {
                 entry.enabled = on;
                 self.inner.set_row_data(i, entry);
+            }
+        }
+    }
+
+    /// Set the enabled flag of one row.
+    pub fn set_enabled(&self, index: usize, on: bool) {
+        if let Some(mut entry) = self.inner.row_data(index) {
+            entry.enabled = on;
+            self.inner.set_row_data(index, entry);
+        }
+    }
+
+    /// Mark the rows named in `exts` as used by another program, and
+    /// only those.
+    pub fn mark_in_use(&self, exts: &[&str]) {
+        for i in 0..self.inner.row_count() {
+            if let Some(mut entry) = self.inner.row_data(i) {
+                let in_use = exts.contains(&entry.name.as_str());
+                if entry.in_use != in_use {
+                    entry.in_use = in_use;
+                    self.inner.set_row_data(i, entry);
+                }
             }
         }
     }

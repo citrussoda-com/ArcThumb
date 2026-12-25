@@ -53,8 +53,13 @@ jobs:
         run: |
           cargo build --lib
           cargo test --test shell_e2e --no-run
+          cargo test --bin arcthumb-config --no-run
 
       # One thread: the tests share the machine-wide registration.
       # ci.yml runs the installer test, because it has the release build.
       - name: Test
         run: cargo test --test shell_e2e -- --ignored --test-threads=1 --nocapture --skip installer
+
+      # The settings window's tests that need real Windows.
+      - name: Test settings window
+        run: cargo test --bin arcthumb-config -- --ignored --test-threads=1

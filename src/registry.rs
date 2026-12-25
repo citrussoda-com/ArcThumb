@@ -71,11 +71,11 @@ pub const PREVIEW_CLSID_STR: &str = "{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}";
 
 /// Standard IID of `IThumbnailProvider`. Explorer looks under
 /// `.<ext>\ShellEx\<this IID>` to find the thumbnail handler.
-const IID_ITHUMBNAILPROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+pub(crate) const IID_ITHUMBNAILPROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
 
 /// Standard IID of `IPreviewHandler`. Explorer looks under
 /// `.<ext>\ShellEx\<this IID>` to find the preview handler.
-const IID_IPREVIEWHANDLER: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
+pub(crate) const IID_IPREVIEWHANDLER: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 
 /// AppID of the standard preview-host surrogate. Setting this on
 /// the CLSID key tells COM to load our DLL inside `prevhost.exe`
@@ -515,6 +515,21 @@ pub fn is_preview_enabled(scope: Scope) -> bool {
     is_subkey_present(
         &scope.root_key(),
         &format!("{}\\InprocServer32", PREVIEW.clsid_root()),
+    )
+}
+
+/// The DLL path registered for the preview handler in this scope.
+pub fn read_registered_preview_dll_path(scope: Scope) -> Option<PathBuf> {
+    read_inproc_default(&scope.root_key(), &PREVIEW.clsid_root())
+}
+
+/// True iff this extension's preview slot in the given scope names our
+/// preview handler.
+pub fn is_preview_extension_registered(scope: Scope, ext: &str) -> bool {
+    is_extension_bound_at(
+        &scope.root_key(),
+        &PREVIEW.ext_shellex_path(ext),
+        PREVIEW_CLSID_STR,
     )
 }
 

@@ -14,7 +14,11 @@
 use std::cell::RefCell;
 use std::error::Error as StdError;
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek};
+use std::path::Path;
 
+use image::RgbaImage;
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, E_POINTER};
 use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::System::Com::{
@@ -40,15 +44,34 @@ fn try_generate_thumbnail(
     stream: IStream,
     cx: u32,
 ) -> std::result::Result<HBITMAP, Box<dyn StdError>> {
-    let settings = &settings::current();
-
     // Recover the on-disk extension (when the host exposes a name on
     // the stream) so the identification label can read "CBZ" instead
     // of the generic "ZIP". Best-effort: `None` falls back to the
     // content-detected format. Done before the reader takes the stream.
     let file_ext = stream_file_ext(&stream);
+    let image = render_thumbnail(ComStreamReader::new(stream), file_ext.as_deref(), cx)?;
+    Ok(bitmap::from_rgba(&image)?)
+}
 
-    let reader = ComStreamReader::new(stream);
+/// The thumbnail Explorer would get for the file at `path`, made in this
+/// process. The settings GUI uses it to tell a file ArcThumb can't read
+/// from one Explorer just doesn't show.
+pub fn thumbnail_of_file(
+    path: &Path,
+    size: u32,
+) -> std::result::Result<RgbaImage, Box<dyn StdError>> {
+    let file_ext = extension_of(&path.to_string_lossy());
+    let reader = BufReader::new(File::open(path)?);
+    render_thumbnail(reader, file_ext.as_deref(), clamp_thumbnail_size(size))
+}
+
+fn render_thumbnail<R: Read + Seek>(
+    reader: R,
+    file_ext: Option<&str>,
+    cx: u32,
+) -> std::result::Result<RgbaImage, Box<dyn StdError>> {
+    let settings = &settings::current();
+
     // Format-dispatching decoder with pre-decode size guards against
     // decompression bombs. `decode_for_thumbnail` additionally asks
     // the JPEG decoder to drop to a 1/2, 1/4 or 1/8 DCT scale when
@@ -69,10 +92,8 @@ fn try_generate_thumbnail(
     // Bake the identification overlay (border / format label) when the
     // user has opted in. A no-op by default, so existing installs keep
     // the bare cover image.
-    overlay::apply_overlay(&mut resized, first.kind, file_ext.as_deref(), settings);
-
-    let hbmp = bitmap::from_rgba(&resized)?;
-    Ok(hbmp)
+    overlay::apply_overlay(&mut resized, first.kind, file_ext, settings);
+    Ok(resized)
 }
 
 /// Best-effort lookup of the source file's extension via the stream's

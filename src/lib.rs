@@ -13,6 +13,7 @@
 #![allow(non_snake_case)]
 
 mod archive;
+pub mod association;
 mod bitmap;
 mod com;
 mod decode;
@@ -35,7 +36,7 @@ use windows::Win32::System::Com::IClassFactory;
 use windows::core::{GUID, HRESULT, Interface};
 
 pub use archive::remove_temp_files;
-pub use com::CLSID_ARCTHUMB_PROVIDER;
+pub use com::{CLSID_ARCTHUMB_PROVIDER, thumbnail_of_file};
 pub use preview::CLSID_ARCTHUMB_PREVIEW;
 
 /// COM error: "no class factory for the requested CLSID".

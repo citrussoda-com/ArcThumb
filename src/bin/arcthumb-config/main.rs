@@ -45,12 +45,17 @@
 mod apply;
 mod cache;
 mod cli;
+mod clipboard;
+mod diagnosis;
+mod diagnosis_view;
 mod dialogs;
 mod dll_path;
 mod elevate;
 mod extension_model;
+mod file_check;
 mod locale;
 mod message_box;
+mod shell_settings;
 mod state;
 mod ui;
 mod update;
