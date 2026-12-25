@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use super::Offer;
 use crate::ebook;
+use crate::failure::Failure;
 
 pub(super) fn fb2_offer_cover<R: Read + Seek>(
     mut reader: R,
@@ -19,7 +20,9 @@ pub(super) fn fb2_offer_cover<R: Read + Seek>(
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     let (name, cover) =
-        ebook::fb2::try_extract_cover(&bytes).ok_or("FB2 has no embedded cover image")?;
+        ebook::fb2::try_extract_cover(&bytes).ok_or_else(|| -> Box<dyn Error> {
+            Failure::NoCover.because("FB2 has no embedded cover image")
+        })?;
     let _ = offer(&name, Ok(cover)); // there is no second candidate
     Ok(())
 }

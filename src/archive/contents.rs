@@ -11,7 +11,7 @@ use std::io::{BufReader, Read, Seek};
 use std::ops::ControlFlow;
 
 use super::detect::Format;
-use super::{checked_format, rar, sevenz, tar, zip};
+use super::{checked_format, rar, sevenz, tar, unrecognised, zip};
 use crate::settings::Settings;
 
 /// Receives images as they are read: the position in
@@ -50,7 +50,7 @@ impl<R: Read + Seek> Contents<R> {
             }
             Format::SevenZ => {
                 let archive = sevenz::open(&mut reader)?;
-                let entries = sevenz::list_images(&archive, settings);
+                let entries = sevenz::list_images(&archive, settings)?;
                 (Source::SevenZ(reader, Box::new(archive)), entries)
             }
             Format::Tar => {
@@ -59,7 +59,7 @@ impl<R: Read + Seek> Contents<R> {
             }
             Format::Rar => return Self::from_spool(rar::Spool::new(reader)?, settings).map(Some),
             Format::Fb2 | Format::Mobi => return Ok(None),
-            Format::Unknown => return Err("unrecognised archive format".into()),
+            Format::Unknown => return Err(unrecognised()),
         };
         Ok(Some(Self {
             source,

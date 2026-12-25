@@ -7,10 +7,10 @@ use image::DynamicImage;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, DEFAULT_CHARSET,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL, HDC, HGDIOBJ, IntersectClipRect,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, FW_NORMAL, HDC, HGDIOBJ,
+    IntersectClipRect, InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -31,6 +31,7 @@ use super::layout::{Grid, Rect, Single, crop, px};
 use super::loader::{Input, Loaded, Loader, WM_LOADED, shrink};
 use super::render::{CachedBitmap, Colors, client_rect, colorref, fill, fit_inside, to_win32};
 use super::text::Text;
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::{PreviewLayout, Settings};
 
@@ -154,40 +155,12 @@ impl Gallery {
 
     pub fn paint(&self, hwnd: HWND, hdc: HDC, client: Rect, colors: Colors) {
         let dpi = dpi(hwnd);
-        let saved = unsafe { SaveDC(hdc) };
-        let font = unsafe {
-            CreateFontW(
-                -px(FONT_SIZE, dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                self.text.font(),
-            )
-        };
-        unsafe {
-            SelectObject(hdc, HGDIOBJ(font.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, colorref(colors.text));
-        }
-        match self.open {
+        with_font(hdc, dpi, self.text, colors, || match self.open {
             Some((index, failed)) => {
                 self.paint_single(hdc, single(hwnd, client), dpi, colors, index, failed)
             }
             None => self.paint_grid(hwnd, hdc, dpi, colors),
-        }
-        unsafe {
-            let _ = RestoreDC(hdc, saved);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
+        });
     }
 
     fn paint_grid(&self, hwnd: HWND, hdc: HDC, dpi: u32, colors: Colors) {
@@ -334,6 +307,60 @@ fn centred(w: i32, h: i32, area: Rect) -> Rect {
         w: dest_w,
         h: dest_h,
     }
+}
+
+/// Run `draw` with the font and colour of the pane's texts selected.
+fn with_font(hdc: HDC, dpi: u32, text: Text, colors: Colors, draw: impl FnOnce()) {
+    let saved = unsafe { SaveDC(hdc) };
+    let font = unsafe {
+        CreateFontW(
+            -px(FONT_SIZE, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            text.font(),
+        )
+    };
+    unsafe {
+        SelectObject(hdc, HGDIOBJ(font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colorref(colors.text));
+    }
+    draw();
+    unsafe {
+        let _ = RestoreDC(hdc, saved);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+
+/// Say in the middle of the pane why there is nothing to see. Wraps if
+/// the pane is narrow.
+pub(super) fn paint_failure(hwnd: HWND, hdc: HDC, client: Rect, colors: Colors, failure: Failure) {
+    let dpi = dpi(hwnd);
+    let text = Text::current();
+    let mut message: Vec<u16> = text.failure(failure).encode_utf16().collect();
+    let margin = px(10, dpi);
+    let mut area = Rect {
+        x: margin,
+        w: (client.w - 2 * margin).max(1),
+        ..client
+    };
+    with_font(hdc, dpi, text, colors, || {
+        let format = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+        let mut measured = to_win32(area);
+        let height = unsafe { DrawTextW(hdc, &mut message, &mut measured, format | DT_CALCRECT) };
+        area.y += (client.h - height).max(0) / 2;
+        unsafe { DrawTextW(hdc, &mut message, &mut to_win32(area), format) };
+    });
 }
 
 fn draw_text(hdc: HDC, text: &str, area: Rect, align: DRAW_TEXT_FORMAT) {
