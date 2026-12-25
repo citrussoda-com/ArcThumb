@@ -23,6 +23,7 @@ use std::io::Cursor;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
+use crate::failure::Failure;
 use crate::{alog, limits};
 
 /// Decode image bytes into a full-resolution `DynamicImage`,
@@ -122,7 +123,9 @@ fn try_decode_jpeg_scaled(
     let src_w = info.width as u32;
     let src_h = info.height as u32;
     if src_w > limits::MAX_IMAGE_DIMENSION || src_h > limits::MAX_IMAGE_DIMENSION {
-        return Err(format!("JPEG dimensions too large: {src_w}x{src_h}").into());
+        return Err(
+            Failure::TooLarge.because(format!("JPEG dimensions too large: {src_w}x{src_h}"))
+        );
     }
 
     // Ask for target×2. jpeg-decoder picks the largest supported
@@ -147,9 +150,9 @@ fn try_decode_jpeg_scaled(
     };
     let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(bpp);
     if pixel_bytes > limits::MAX_IMAGE_ALLOC {
-        return Err(
-            format!("JPEG decoded buffer would exceed allocation limit: {pixel_bytes}").into(),
-        );
+        return Err(Failure::TooLarge.because(format!(
+            "JPEG decoded buffer would exceed allocation limit: {pixel_bytes}"
+        )));
     }
 
     // Progressive frames are the exception to "scaling shrinks the
@@ -234,11 +237,13 @@ fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
     // Pre-decode size guard — `image::Limits` isn't honoured by every
     // third-party decoder, so we check manually before committing.
     if w > limits::MAX_IMAGE_DIMENSION || h > limits::MAX_IMAGE_DIMENSION {
-        return Err(format!("JXL dimensions too large: {w}x{h}").into());
+        return Err(Failure::TooLarge.because(format!("JXL dimensions too large: {w}x{h}")));
     }
     let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
     if pixel_bytes > limits::MAX_IMAGE_ALLOC {
-        return Err(format!("JXL would allocate {pixel_bytes} bytes, exceeds limit").into());
+        return Err(Failure::TooLarge.because(format!(
+            "JXL would allocate {pixel_bytes} bytes, exceeds limit"
+        )));
     }
 
     Ok(DynamicImage::from_decoder(decoder)?)

@@ -5,13 +5,16 @@ use std::io::{Read, Seek};
 
 use super::Offer;
 use crate::ebook;
+use crate::failure::Failure;
 
 pub(super) fn mobi_offer_cover<R: Read + Seek>(
     reader: R,
     offer: Offer,
 ) -> Result<(), Box<dyn Error>> {
     let (name, cover) =
-        ebook::mobi::try_extract_cover(reader).ok_or("MOBI has no extractable cover image")?;
+        ebook::mobi::try_extract_cover(reader).ok_or_else(|| -> Box<dyn Error> {
+            Failure::NoCover.because("MOBI has no extractable cover image")
+        })?;
     let _ = offer(&name, Ok(cover)); // there is no second candidate
     Ok(())
 }

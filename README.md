@@ -25,7 +25,7 @@ No pressure. Starring the repo or sending a clear bug report is worth just as mu
 
 - Shows the first image (or the cover, if one is identifiable) from an archive as the file's thumbnail in Explorer.
 - For ebooks, parses the format-specific metadata so the right cover is picked instead of an arbitrary embedded image. EPUB uses the OPF manifest, FB2 uses the `<coverpage>` reference, and MOBI/AZW/AZW3 use the EXTH 201 CoverOffset record.
-- Lists the images inside an archive in Explorer's preview pane (`Alt+P`), so you can see what it holds without opening it. Click one to enlarge it. Ebooks show their cover.
+- Lists the images inside an archive in Explorer's preview pane (`Alt+P`), so you can see what it holds without opening it. Click one to enlarge it. Ebooks show their cover. If there is nothing to show, the pane says why, for example that the archive is protected by a password.
 - Can bake an identification overlay into archive thumbnails — a format-coloured border and a corner label (`CBZ`, `EPUB`, …) — so archives stand out from plain images. Off by default.
 - Provides a small configuration GUI (`arcthumb-config.exe`) for toggling extensions, sort order, cover-name preference, the preview pane, the identification overlay, and the UI language.
 - Installs per-user under `%LOCALAPPDATA%\Programs\ArcThumb` by default with no admin rights. Run the installer elevated to install machine-wide under `%ProgramFiles%\ArcThumb` instead — required when Explorer runs at high integrity, such as Windows Sandbox.
@@ -277,7 +277,6 @@ The Inno Setup installer does not write any CLSID keys directly. It runs `arcthu
 - Animated GIF and animated WebP show only the first frame.
 - Encrypted archives are not supported.
 - Very large archives are skipped by safety limits: ZIP and 7z handle files of any practical size, TAR and RAR are capped at 2 GiB, and image decoding stops at 512 MiB to defend against decompression bombs.
-- The preview pane shows the cover image only. There is no multi-image gallery view.
 
 ## License
 

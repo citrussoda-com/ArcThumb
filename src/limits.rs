@@ -6,6 +6,8 @@
 //! a malicious or malformed archive can't take the user's desktop
 //! down with it.
 
+use crate::failure::Failure;
+
 /// Maximum size for ZIP / 7z archives (and ZIP-based formats like
 /// EPUB and CBZ). These have a central directory / metadata footer
 /// at the end of the file, so the parser reads only the small index
@@ -71,7 +73,7 @@ pub fn read_capped<R: std::io::Read>(
     if read as u64 > cap {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("entry exceeds the {cap} byte limit"),
+            Failure::TooLarge.because(format!("entry exceeds the {cap} byte limit")),
         ));
     }
     Ok(buf)
