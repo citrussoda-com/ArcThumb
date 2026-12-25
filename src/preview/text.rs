@@ -97,7 +97,7 @@ impl Text {
             (Self::Japanese, Failure::TooLarge) => "大きすぎるため表示できません",
             (Self::Japanese, Failure::Unsupported) => "対応していない形式です",
             (Self::Japanese, Failure::Unreadable) => {
-                "ファイルを読み取れません。壊れている可能性があります。"
+                "ファイルを読み取れません。\n壊れている可能性があります。"
             }
         }
     }
