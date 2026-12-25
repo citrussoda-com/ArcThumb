@@ -629,6 +629,60 @@ fn preview_lists_every_image_and_opens_them() {
     }
 }
 
+/// A file that can't be shown gets a message in the pane, and the next
+/// file replaces it.
+#[test]
+fn preview_says_why_there_is_nothing_to_show() {
+    let _com = ComApartment::enter();
+    let (_dll, factory) = load_preview_factory();
+    let unknown: windows::core::IUnknown =
+        unsafe { factory.CreateInstance(None).expect("CreateInstance failed") };
+    let preview: IPreviewHandler = unknown.cast().expect("IPreviewHandler");
+    let init: IInitializeWithStream = unknown.cast().expect("IInitializeWithStream");
+    let ole: IOleWindow = unknown.cast().expect("IOleWindow");
+
+    let parent = create_hidden_parent();
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: 400,
+        bottom: 400,
+    };
+    let show = |bytes: &[u8]| unsafe {
+        let stream = SHCreateMemStream(Some(bytes)).expect("SHCreateMemStream");
+        init.Initialize(&stream, 0).expect("Initialize");
+        preview.DoPreview().expect("DoPreview");
+    };
+    unsafe { preview.SetWindow(parent, &rect).expect("SetWindow") };
+    show(include_bytes!("fixtures/locked.zip"));
+    unsafe {
+        let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+    }
+    let child = unsafe { ole.GetWindow().expect("GetWindow") };
+    pump_messages();
+
+    // Text in the middle, nothing but background elsewhere.
+    let has_drawing = |rows: std::ops::Range<i32>| unsafe {
+        let dc = GetDC(Some(child));
+        let background = GetPixel(dc, 1, 1);
+        let found = rows
+            .flat_map(|y| (0..400).map(move |x| (x, y)))
+            .any(|(x, y)| GetPixel(dc, x, y) != background);
+        ReleaseDC(Some(child), dc);
+        found
+    };
+    assert!(has_drawing(185..215), "no message in the pane");
+    assert!(!has_drawing(20..60), "something else in the pane");
+
+    show(&make_test_zip(BLUE));
+    assert_eq!(wait_for_centre(child, BLUE), BLUE, "next file");
+
+    unsafe {
+        preview.Unload().expect("Unload");
+        let _ = DestroyWindow(parent);
+    }
+}
+
 #[test]
 fn preview_handler_unload_is_safe_without_dopreview() {
     let _com = ComApartment::enter();

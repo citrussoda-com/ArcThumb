@@ -8,6 +8,7 @@ use windows::core::{PCWSTR, w};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
+use crate::failure::Failure;
 use crate::language::os_preferred_ui_languages;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,26 @@ impl Text {
         match self {
             Self::English => "This image can't be shown",
             Self::Japanese => "この画像は表示できません",
+        }
+    }
+
+    /// Shown instead of the images when there is nothing to show.
+    pub fn failure(self, failure: Failure) -> &'static str {
+        match (self, failure) {
+            (Self::English, Failure::Password) => "This file is protected by a password",
+            (Self::English, Failure::NoImages) => "This file has no images to show",
+            (Self::English, Failure::NoCover) => "No cover image found",
+            (Self::English, Failure::TooLarge) => "Too large to preview",
+            (Self::English, Failure::Unsupported) => "This format is not supported",
+            (Self::English, Failure::Unreadable) => "This file can't be read. It may be damaged.",
+            (Self::Japanese, Failure::Password) => "パスワードで保護されています",
+            (Self::Japanese, Failure::NoImages) => "表示できる画像がありません",
+            (Self::Japanese, Failure::NoCover) => "表紙の画像が見つかりません",
+            (Self::Japanese, Failure::TooLarge) => "大きすぎるため表示できません",
+            (Self::Japanese, Failure::Unsupported) => "対応していない形式です",
+            (Self::Japanese, Failure::Unreadable) => {
+                "ファイルを読み取れません。壊れている可能性があります。"
+            }
         }
     }
 }

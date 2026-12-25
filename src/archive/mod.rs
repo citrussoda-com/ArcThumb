@@ -29,6 +29,7 @@ use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 
+use crate::failure::Failure;
 #[cfg(test)]
 use crate::settings::SUPPORTED_IMAGE_EXTS;
 use crate::settings::Settings;
@@ -122,10 +123,9 @@ pub fn decode_first_image<R: Read + Seek, T>(
     let kind = outcome?;
     match found {
         Some((name, image)) => Ok(Decoded { name, image, kind }),
-        None => {
-            Err(last_error
-                .unwrap_or_else(|| "archive contains no (small enough) image files".into()))
-        }
+        None => Err(last_error.unwrap_or_else(|| {
+            Failure::NoImages.because("archive contains no (small enough) image files")
+        })),
     }
 }
 
@@ -144,8 +144,28 @@ fn offer_images<R: Read + Seek>(
         Format::Tar => tar::tar_offer_images(reader, settings, offer).map(|()| ContentKind::Tar),
         Format::Fb2 => fb2::fb2_offer_cover(reader, offer).map(|()| ContentKind::Fb2),
         Format::Mobi => mobi::mobi_offer_cover(reader, offer).map(|()| ContentKind::Mobi),
-        Format::Unknown => Err("unrecognised archive format".into()),
+        Format::Unknown => Err(unrecognised()),
     }
+}
+
+/// Drop the images over the per-entry size cap from a list of index, name
+/// and size. An error if that leaves none, because "no images" would be
+/// the wrong thing to tell the user.
+fn small_enough(images: Vec<(usize, String, u64)>) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
+    let had_images = !images.is_empty();
+    let kept: Vec<_> = images
+        .into_iter()
+        .filter(|&(_, _, size)| size <= limits::MAX_ENTRY_SIZE)
+        .map(|(index, name, _)| (index, name))
+        .collect();
+    if had_images && kept.is_empty() {
+        return Err(Failure::TooLarge.because("every image is over the size limit"));
+    }
+    Ok(kept)
+}
+
+fn unrecognised() -> Box<dyn Error> {
+    Failure::Unsupported.because("unrecognised archive format")
 }
 
 /// Detect the format of `reader` and check the archive against the size
@@ -162,7 +182,9 @@ fn checked_format<R: Read + Seek>(reader: &mut R) -> Result<Format, Box<dyn Erro
     let total = reader.seek(SeekFrom::End(0))?;
     let max_size = max_archive_size_for(format);
     if total > max_size {
-        return Err(format!("archive too large ({total} bytes > {max_size} limit)").into());
+        return Err(Failure::TooLarge.because(format!(
+            "archive too large ({total} bytes > {max_size} limit)"
+        )));
     }
     reader.seek(SeekFrom::Start(0))?;
     Ok(format)
@@ -473,5 +495,77 @@ xmlns:l=\"http://www.w3.org/1999/xlink\">\n\
 </FictionBook>"
         )
         .into_bytes()
+    }
+
+    // ---------------------------------------------------------------
+    // Failure: what the preview pane tells the user
+    // ---------------------------------------------------------------
+
+    /// What the cover search makes of `bytes`.
+    fn failure_of(bytes: &[u8]) -> Failure {
+        match decode_first_image(Cursor::new(bytes), &Settings::default(), reject_bad) {
+            Ok(found) => panic!("found {}", found.name),
+            Err(e) => Failure::of(&*e),
+        }
+    }
+
+    #[test]
+    fn encrypted_archives_are_recognised() {
+        for (name, bytes) in [
+            (
+                "zip",
+                &include_bytes!("../../tests/fixtures/locked.zip")[..],
+            ),
+            (
+                "AES zip",
+                include_bytes!("../../tests/fixtures/locked-aes.zip"),
+            ),
+            ("7z", include_bytes!("../../tests/fixtures/locked.7z")),
+            (
+                "7z with encrypted names",
+                include_bytes!("../../tests/fixtures/locked-names.7z"),
+            ),
+            ("rar", include_bytes!("../../tests/fixtures/locked.rar")),
+            (
+                "rar with encrypted names",
+                include_bytes!("../../tests/fixtures/locked-names.rar"),
+            ),
+        ] {
+            assert_eq!(failure_of(bytes), Failure::Password, "{name}");
+        }
+    }
+
+    #[test]
+    fn unsupported_formats_are_recognised() {
+        for (name, bytes) in [
+            (
+                "PPMd 7z",
+                &include_bytes!("../../tests/fixtures/ppmd.7z")[..],
+            ),
+            ("LZMA zip", include_bytes!("../../tests/fixtures/lzma.zip")),
+            ("not an archive", b"plain text"),
+        ] {
+            assert_eq!(failure_of(bytes), Failure::Unsupported, "{name}");
+        }
+    }
+
+    #[test]
+    fn archives_without_images_are_told_from_damaged_ones() {
+        let rar = rar::tests::build_rar4(&[("notes.txt", b"text")]);
+        assert_eq!(failure_of(&rar), Failure::NoImages);
+        let rar = rar::tests::build_rar4(&[("1.png", b"bad")]);
+        assert_eq!(failure_of(&rar), Failure::Unreadable);
+        assert_eq!(failure_of(b"PK\x03\x04 cut off"), Failure::Unreadable);
+        assert_eq!(failure_of(b"<FictionBook></FictionBook>"), Failure::NoCover);
+    }
+
+    #[test]
+    fn archives_with_only_oversized_images_are_too_large() {
+        let image = |size| (0, "1.png".to_string(), size);
+        let too_large = small_enough(vec![image(limits::MAX_ENTRY_SIZE + 1)]).unwrap_err();
+        assert_eq!(Failure::of(&*too_large), Failure::TooLarge);
+        let mixed = small_enough(vec![image(limits::MAX_ENTRY_SIZE + 1), image(1)]);
+        assert_eq!(mixed.unwrap().len(), 1);
+        assert!(small_enough(Vec::new()).unwrap().is_empty());
     }
 }

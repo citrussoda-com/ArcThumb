@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::{ContentKind, Offer};
+use crate::failure::Failure;
 use crate::settings::Settings;
 use crate::{ebook, limits};
 
@@ -60,12 +61,11 @@ pub(super) fn open<R: Read + Seek>(
     // by this point — but `len()` is still useful as a backstop and
     // bounds the work the downstream candidate loop will do.
     if archive.len() > limits::MAX_ARCHIVE_ENTRIES {
-        return Err(format!(
+        return Err(Failure::TooLarge.because(format!(
             "archive has too many entries ({} > {} limit)",
             archive.len(),
             limits::MAX_ARCHIVE_ENTRIES
-        )
-        .into());
+        )));
     }
     Ok(archive)
 }
@@ -134,15 +134,26 @@ pub(super) fn zip_offer_images<R: Read + Seek>(
     // Already offered, and it could not be decoded.
     candidates.retain(|(_, name)| declared_cover.as_ref() != Some(name));
 
+    let mut offered = false;
+    let mut unusable: Option<Box<dyn Error>> = None;
     for (index, name) in settings.rank_images(candidates) {
         // Entries that can't be used (oversized, encrypted, unsupported
         // compression) don't count as an attempt: the next best image
         // may be fine.
-        if is_usable_entry(&mut archive, index)
-            && offer(&name, read_entry(&mut archive, index)).is_break()
-        {
+        if !is_usable_entry(&mut archive, index) {
+            if unusable.is_none() {
+                unusable = read_entry(&mut archive, index).err();
+            }
+            continue;
+        }
+        offered = true;
+        if offer(&name, read_entry(&mut archive, index)).is_break() {
             break;
         }
+    }
+    // Say what is wrong with the images rather than that there are none.
+    if !offered && let Some(e) = unusable {
+        return Err(e);
     }
 
     Ok(if is_epub {
@@ -161,7 +172,7 @@ pub(super) fn read_entry<R: Read + Seek>(
     let file = archive.by_index(index)?;
     let size = file.size();
     if size > limits::MAX_ENTRY_SIZE {
-        return Err("ZIP entry too large".into());
+        return Err(Failure::TooLarge.because("ZIP entry too large"));
     }
     Ok(limits::read_capped(file, size, limits::MAX_ENTRY_SIZE)?)
 }

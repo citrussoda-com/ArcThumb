@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime};
 
 use unrar::Archive;
 
-use super::{Deliver, Offer};
+use super::{Deliver, Offer, small_enough};
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::Settings;
 
@@ -66,28 +67,29 @@ pub(super) fn list_images(
     spool: &Spool,
     settings: &Settings,
 ) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
-    let mut candidates: Vec<(usize, String)> = Vec::new();
+    let mut candidates: Vec<(usize, String, u64)> = Vec::new();
     for (index, entry) in Archive::new(&spool.0).open_for_listing()?.enumerate() {
         if index >= limits::MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
+            return Err(Failure::TooLarge.because(format!(
                 "archive has too many entries (> {} limit)",
                 limits::MAX_ARCHIVE_ENTRIES
-            )
-            .into());
+            )));
         }
-        let Ok(e) = entry else { continue };
+        let e = match entry {
+            Ok(e) => e,
+            // The listing ends here. Keep what came before.
+            Err(e) if candidates.is_empty() => return Err(e.into()),
+            Err(_) => break,
+        };
         if e.is_directory() {
-            continue;
-        }
-        if e.unpacked_size > limits::MAX_ENTRY_SIZE {
             continue;
         }
         let name = e.filename.to_string_lossy().into_owned();
         if settings.accepts_image_ext(&name) {
-            candidates.push((index, name));
+            candidates.push((index, name, e.unpacked_size));
         }
     }
-    Ok(candidates)
+    small_enough(candidates)
 }
 
 /// Extract the entry at position `target` of the listing. Matching on
@@ -122,7 +124,9 @@ pub(super) fn read_entries(
                 // Checked again because unrar buffers whatever size the
                 // header declares.
                 if header.entry().unpacked_size > limits::MAX_ENTRY_SIZE {
-                    if deliver(index, Err("RAR entry too large".into())).is_break() {
+                    if deliver(index, Err(Failure::TooLarge.because("RAR entry too large")))
+                        .is_break()
+                    {
                         return Ok(());
                     }
                 } else {

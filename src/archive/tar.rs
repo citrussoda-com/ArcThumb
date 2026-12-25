@@ -6,7 +6,8 @@ use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 
-use super::{Deliver, Offer};
+use super::{Deliver, Offer, small_enough};
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::Settings;
 
@@ -18,20 +19,16 @@ pub(super) fn list_images<R: Read + Seek>(
 ) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = tar::Archive::new(reader);
-    let mut candidates: Vec<(usize, String)> = Vec::new();
+    let mut candidates: Vec<(usize, String, u64)> = Vec::new();
     for (index, entry) in archive.entries_with_seek()?.enumerate() {
         if index >= limits::MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
+            return Err(Failure::TooLarge.because(format!(
                 "archive has too many entries (> {} limit)",
                 limits::MAX_ARCHIVE_ENTRIES
-            )
-            .into());
+            )));
         }
         let entry = entry?;
         if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        if entry.size() > limits::MAX_ENTRY_SIZE {
             continue;
         }
         // `path_bytes`, not `path`: on Windows `path()` fails for a
@@ -40,10 +37,10 @@ pub(super) fn list_images<R: Read + Seek>(
         // enough to sort and to check the extension.
         let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
         if settings.accepts_image_ext(&name) {
-            candidates.push((index, name));
+            candidates.push((index, name, entry.size()));
         }
     }
-    Ok(candidates)
+    small_enough(candidates)
 }
 
 pub(super) fn tar_offer_images<R: Read + Seek>(

@@ -12,7 +12,8 @@ use std::ops::ControlFlow;
 
 use sevenz_rust2::{Archive, BlockDecoder, Password};
 
-use super::{Deliver, Offer};
+use super::{Deliver, Offer, small_enough};
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::Settings;
 
@@ -30,11 +31,10 @@ pub(super) fn open<R: Read + Seek>(reader: &mut R) -> Result<Archive, Box<dyn Er
 
     let entry_count = archive.files.len();
     if entry_count > limits::MAX_ARCHIVE_ENTRIES {
-        return Err(format!(
+        return Err(Failure::TooLarge.because(format!(
             "archive has too many entries ({entry_count} > {} limit)",
             limits::MAX_ARCHIVE_ENTRIES
-        )
-        .into());
+        )));
     }
     Ok(archive)
 }
@@ -44,18 +44,18 @@ pub(super) fn open<R: Read + Seek>(reader: &mut R) -> Result<Archive, Box<dyn Er
 /// The 7z metadata lives in the footer, which `Archive::read` has already
 /// parsed, so this reads no compressed data. Images are extracted by
 /// index and not by name, because names need not be unique.
-pub(super) fn list_images(archive: &Archive, settings: &Settings) -> Vec<(usize, String)> {
-    archive
+pub(super) fn list_images(
+    archive: &Archive,
+    settings: &Settings,
+) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
+    let images = archive
         .files
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            !f.is_directory()
-                && settings.accepts_image_ext(f.name())
-                && f.size() <= limits::MAX_ENTRY_SIZE
-        })
-        .map(|(i, f)| (i, f.name().to_string()))
-        .collect()
+        .filter(|(_, f)| !f.is_directory() && settings.accepts_image_ext(f.name()))
+        .map(|(i, f)| (i, f.name().to_string(), f.size()))
+        .collect();
+    small_enough(images)
 }
 
 pub(super) fn sevenz_offer_images<R: Read + Seek>(
@@ -64,7 +64,7 @@ pub(super) fn sevenz_offer_images<R: Read + Seek>(
     offer: Offer,
 ) -> Result<(), Box<dyn Error>> {
     let archive = open(&mut reader)?;
-    let candidates = list_images(&archive, settings);
+    let candidates = list_images(&archive, settings)?;
     for (index, name) in settings.rank_images(candidates) {
         if offer(&name, read_entry(&mut reader, &archive, index)).is_break() {
             break;
@@ -148,9 +148,9 @@ pub(super) fn read_entries<R: Read + Seek>(
             }
             skipped = skipped.saturating_add(entry.size());
             if skipped > limits::MAX_SOLID_SKIP {
-                return Err(sevenz_rust2::Error::Other(
-                    "too much data ahead of the image in a solid 7z block".into(),
-                ));
+                let e = Failure::TooLarge
+                    .because("too much data ahead of the image in a solid 7z block");
+                return Err(std::io::Error::other(e).into());
             }
             std::io::copy(r, &mut std::io::sink())?;
             Ok(true)
@@ -177,7 +177,7 @@ fn check_start_header<R: Read>(reader: &mut R, file_size: u64) -> Result<(), Box
     let header_size = u64::from_le_bytes(head[20..28].try_into().unwrap());
 
     if header_size > limits::MAX_SEVENZ_HEADER_SIZE {
-        return Err(format!("7z header too large ({header_size} bytes)").into());
+        return Err(Failure::TooLarge.because(format!("7z header too large ({header_size} bytes)")));
     }
     let end = SIGNATURE_HEADER_SIZE
         .checked_add(offset)

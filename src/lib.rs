@@ -18,6 +18,7 @@ mod com;
 mod decode;
 mod ebook;
 pub mod elevation;
+mod failure;
 pub mod language;
 mod limits;
 mod log;
