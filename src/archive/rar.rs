@@ -408,9 +408,8 @@ pub(super) mod tests {
     // ---------------------------------------------------------------
     // end-to-end: image-extension mask gating
     //
-    // RAR test fixture only supports single-entry archives, so the
-    // "exclude one of two" variant is covered by zip/tar/7z. Here we
-    // verify the simpler invariants: zero-mask rejects a real image,
+    // The "exclude one of two" variant is covered by zip/tar/7z. Here
+    // we verify the simpler invariants: zero-mask rejects a real image,
     // and every solo-enabled mask accepts its own extension through
     // the real RAR-listing path.
     // ---------------------------------------------------------------
@@ -529,8 +528,7 @@ pub(super) mod tests {
     fn rar_mask_disabling_target_extension_rejects_entry() {
         // Complement to the solo-enabled test: for every supported
         // extension, disable ONLY its bit and confirm the RAR entry
-        // is rejected. Covers the "exclude by mask" direction that
-        // the single-file fixture couldn't express above.
+        // is rejected.
         use crate::settings::{SUPPORTED_IMAGE_EXTS, Settings, default_enabled_image_exts_mask};
 
         let png = make_tiny_png();
