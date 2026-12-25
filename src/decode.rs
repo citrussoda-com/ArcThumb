@@ -229,6 +229,7 @@ fn decode_via_image_crate(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> 
 
 #[cfg(feature = "jxl")]
 fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
+    use image::ImageDecoder;
     use jxl_image_rs_integration::JxlDecoder;
 
     let decoder = JxlDecoder::new(Cursor::new(bytes))?;
@@ -239,7 +240,8 @@ fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
     if w > limits::MAX_IMAGE_DIMENSION || h > limits::MAX_IMAGE_DIMENSION {
         return Err(Failure::TooLarge.because(format!("JXL dimensions too large: {w}x{h}")));
     }
-    let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    // Not simply 4 bytes per pixel: 16-bit and float images need more.
+    let pixel_bytes = decoder.total_bytes();
     if pixel_bytes > limits::MAX_IMAGE_ALLOC {
         return Err(Failure::TooLarge.because(format!(
             "JXL would allocate {pixel_bytes} bytes, exceeds limit"
@@ -265,6 +267,16 @@ mod tests {
             .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    #[cfg(feature = "jxl")]
+    #[test]
+    fn a_huge_16_bit_jxl_is_too_large() {
+        // 10000 x 9500 pixels: 570 MB at 6 bytes each.
+        let bytes = include_bytes!("../tests/fixtures/huge-16-bit.jxl");
+        let e = decode_with_limits("a.jxl", bytes).expect_err("over the limit");
+        assert_eq!(Failure::of(&*e), Failure::TooLarge);
+        assert!(e.to_string().contains("would allocate"), "{e}");
     }
 
     fn make_jpeg(w: u32, h: u32) -> Vec<u8> {

@@ -27,7 +27,7 @@ pub(super) fn open<R: Read + Seek>(reader: &mut R) -> Result<Archive, Box<dyn Er
     // Encrypted archives are unsupported (README), so the password is
     // always empty. `Archive::read` seeks to the end itself to learn
     // the file size, so there is no size argument any more.
-    let archive = Archive::read(reader, &Password::empty())?;
+    let mut archive = Archive::read(reader, &Password::empty())?;
 
     let entry_count = archive.files.len();
     if entry_count > limits::MAX_ARCHIVE_ENTRIES {
@@ -36,7 +36,34 @@ pub(super) fn open<R: Read + Seek>(reader: &mut R) -> Result<Archive, Box<dyn Er
             limits::MAX_ARCHIVE_ENTRIES
         )));
     }
+    move_empty_entries_to_the_end(&mut archive);
     Ok(archive)
+}
+
+/// Put the entries without data (folders, empty files) behind all others.
+///
+/// `BlockDecoder` takes the files of a block to be consecutive. Some
+/// programs, such as py7zr, list folders between them. Each folder would
+/// then cost the block its last file.
+fn move_empty_entries_to_the_end(archive: &mut Archive) {
+    let files = std::mem::take(&mut archive.files);
+    let map = &mut archive.stream_map;
+    for first in &mut map.block_first_file_index {
+        *first = files[..*first].iter().filter(|f| f.has_stream()).count();
+    }
+    let blocks = std::mem::take(&mut map.file_block_index);
+    let (with_data, empty): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .zip(blocks)
+        .partition(|(file, _)| file.has_stream());
+    for (file, block) in with_data {
+        archive.files.push(file);
+        map.file_block_index.push(block);
+    }
+    for (file, _) in empty {
+        archive.files.push(file);
+        map.file_block_index.push(None);
+    }
 }
 
 /// Index and name of every image entry within the size cap.
@@ -277,6 +304,36 @@ mod tests {
             read_first_image(sz, &Settings::default()).expect("solid 7z read_first_image");
         assert_eq!(name, "cover.png");
         assert_eq!(bytes, b"bytes of the cover");
+    }
+
+    #[test]
+    fn sevenz_reads_every_image_when_folders_are_listed_in_between() {
+        let mut reader =
+            Cursor::new(&include_bytes!("../../tests/fixtures/folders-between.7z")[..]);
+        let archive = super::open(&mut reader).expect("open");
+        let mut images = super::list_images(&archive, &Settings::default()).expect("list");
+        images.sort_by(|a, b| a.1.cmp(&b.1));
+        let names: Vec<&str> = images.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "book/ch1/1.png",
+                "book/ch1/2.png",
+                "book/ch2/1.png",
+                "book/ch2/2.png",
+                "book/ch3/1.png",
+                "book/ch3/2.png",
+            ]
+        );
+        for (index, name) in images {
+            // Every page has its own colour: the chapter in red, the page
+            // in green.
+            let digit = |at: usize| name.as_bytes()[at] - b'0';
+            let expected = [digit(7) * 80, digit(9) * 100, 0, 255];
+            let bytes = super::read_entry(&mut reader, &archive, index).expect(&name);
+            let image = crate::decode::decode_with_limits(&name, &bytes).expect(&name);
+            assert_eq!(image.to_rgba8().get_pixel(0, 0).0, expected, "{name}");
+        }
     }
 
     #[test]

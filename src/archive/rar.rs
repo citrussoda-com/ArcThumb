@@ -215,8 +215,9 @@ fn make_temp_path(dir: &Path, ext: &str) -> PathBuf {
     dir.join(name)
 }
 
-/// Delete every spooled archive of this user, whatever its age. For the uninstaller: after it runs there is no next thumbnail
-/// request to sweep up orphans. Best effort.
+/// Delete every spooled archive of this user, whatever its age. For the
+/// uninstaller: after it runs there is no next thumbnail request to sweep
+/// up orphans. Best effort.
 pub fn remove_temp_files() {
     for dir in temp_dirs() {
         sweep_temp_files(&dir, None);
@@ -226,8 +227,7 @@ pub fn remove_temp_files() {
 /// Delete the `arcthumb_*` temp files in `temp_dir` that are older than
 /// `max_age`, or all of them when it is `None`.
 ///
-/// Normally the `TempGuard` RAII in `rar_offer_images` cleans up
-/// after itself. But if Explorer is killed (task manager, crash)
+/// Normally [`Spool`] deletes its file when it is dropped. But if Explorer is killed (task manager, crash)
 /// mid-extraction, the temp file leaks. This function sweeps those
 /// up on a process's first RAR thumbnail request and on uninstall —
 /// best-effort, all errors are silently ignored.

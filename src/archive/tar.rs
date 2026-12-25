@@ -27,7 +27,12 @@ pub(super) fn list_images<R: Read + Seek>(
                 limits::MAX_ARCHIVE_ENTRIES
             )));
         }
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The listing ends here. Keep what came before.
+            Err(e) if candidates.is_empty() => return Err(e.into()),
+            Err(_) => break,
+        };
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -154,6 +159,17 @@ mod tests {
         }
         buf.extend_from_slice(&[0u8; 1024]); // end-of-archive marker
         Cursor::new(buf)
+    }
+
+    #[test]
+    fn tar_damaged_further_on_still_yields_the_images_before() {
+        let mut tar = build_raw_tar(&[(b"page1.png", b"image bytes")]).into_inner();
+        let end = tar.len() - 1024;
+        tar[end..end + 512].fill(0xAA); // not a header
+        let (name, bytes) =
+            read_first_image(Cursor::new(tar), &Settings::default()).expect("tar read");
+        assert_eq!(name, "page1.png");
+        assert_eq!(bytes, b"image bytes");
     }
 
     #[test]
