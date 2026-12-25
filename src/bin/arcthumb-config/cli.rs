@@ -91,16 +91,19 @@ pub trait CliOps {
     fn is_clsid_registered(&self, scope: Scope) -> bool;
     fn is_extension_registered(&self, scope: Scope, ext: &'static str) -> bool;
     fn is_preview_enabled(&self, scope: Scope) -> bool;
+    fn is_folders_enabled(&self, scope: Scope) -> bool;
     fn known_extensions(&self, scope: Scope) -> Option<Vec<String>>;
     fn record_known_extensions(&self, scope: Scope) -> io::Result<()>;
     fn register_clsid(&self, scope: Scope, dll_path: &Path) -> io::Result<()>;
     fn register_preview_clsid(&self, scope: Scope, dll_path: &Path) -> io::Result<()>;
     fn register_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()>;
     fn register_preview_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()>;
+    fn register_folders(&self, scope: Scope, dll_path: &Path) -> io::Result<()>;
     fn unregister_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()>;
     fn unregister_preview_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()>;
     fn unregister_clsid(&self, scope: Scope) -> io::Result<()>;
     fn unregister_preview_clsid(&self, scope: Scope) -> io::Result<()>;
+    fn unregister_folders(&self, scope: Scope) -> io::Result<()>;
     fn notify_assoc_changed(&self);
     fn remove_temp_files(&self);
 }
@@ -123,6 +126,9 @@ impl CliOps for RealCliOps {
     fn is_preview_enabled(&self, scope: Scope) -> bool {
         registry::is_preview_enabled(scope)
     }
+    fn is_folders_enabled(&self, scope: Scope) -> bool {
+        registry::is_folders_enabled(scope)
+    }
     fn known_extensions(&self, scope: Scope) -> Option<Vec<String>> {
         registry::read_known_extensions(scope)
     }
@@ -141,6 +147,9 @@ impl CliOps for RealCliOps {
     fn register_preview_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()> {
         registry::register_preview_extension(scope, ext)
     }
+    fn register_folders(&self, scope: Scope, dll_path: &Path) -> io::Result<()> {
+        registry::register_folders(scope, dll_path)
+    }
     fn unregister_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()> {
         registry::unregister_extension(scope, ext)
     }
@@ -152,6 +161,9 @@ impl CliOps for RealCliOps {
     }
     fn unregister_preview_clsid(&self, scope: Scope) -> io::Result<()> {
         registry::unregister_preview_clsid(scope)
+    }
+    fn unregister_folders(&self, scope: Scope) -> io::Result<()> {
+        registry::unregister_folders(scope)
     }
     fn notify_assoc_changed(&self) {
         registry::notify_assoc_changed();
@@ -206,11 +218,13 @@ pub fn run_install_in(ops: &dyn CliOps, scope: Scope) -> i32 {
     // The preview pane is one switch, and it covers the enabled
     // extensions only.
     let preview = !upgrade || ops.is_preview_enabled(scope);
+    // Folder thumbnails are newer than the known list, so they follow
+    // the same rule as a new extension.
+    let folders = !upgrade || ops.is_folders_enabled(scope) || !was_known(registry::FOLDER_FEATURE);
 
-    // Both COM classes (thumbnail provider + preview handler) are
-    // registered together on a fresh install so the user gets both
-    // features by default. The GUI's "Enable preview pane" checkbox
-    // can later be unchecked to remove just the preview handler.
+    // A fresh install registers everything, so the user gets every
+    // feature by default. The preview pane and the folder thumbnails can
+    // be switched off in the GUI, which removes just their handler.
     if ops.register_clsid(scope, &dll_path).is_err() {
         return EXIT_CLSID_FAILED;
     }
@@ -230,6 +244,9 @@ pub fn run_install_in(ops: &dyn CliOps, scope: Scope) -> i32 {
         if preview && ops.register_preview_extension(scope, ext).is_err() {
             return EXIT_EXTENSION_FAILED;
         }
+    }
+    if folders && ops.register_folders(scope, &dll_path).is_err() {
+        return EXIT_EXTENSION_FAILED;
     }
     if ops.record_known_extensions(scope).is_err() {
         return EXIT_CLSID_FAILED;
@@ -264,6 +281,7 @@ pub fn run_uninstall(ops: &dyn CliOps) -> i32 {
         }
         complete &= ops.unregister_clsid(scope).is_ok();
         complete &= ops.unregister_preview_clsid(scope).is_ok();
+        complete &= ops.unregister_folders(scope).is_ok();
     }
     ops.notify_assoc_changed();
     // After unregistering, so no new thumbnail request spools another.
@@ -298,6 +316,7 @@ mod tests {
     struct PreviousInstall {
         bound: Vec<&'static str>,
         preview: bool,
+        folders: bool,
         known: Option<Vec<String>>,
     }
 
@@ -325,8 +344,15 @@ mod tests {
             self.previous = Some(PreviousInstall {
                 bound: bound.to_vec(),
                 preview,
+                folders: false,
                 known: known.map(|k| k.iter().map(|e| e.to_string()).collect()),
             });
+            self
+        }
+
+        /// The earlier install had folder thumbnails switched on.
+        fn with_folders(mut self) -> Self {
+            self.previous.as_mut().expect("an earlier install").folders = true;
             self
         }
 
@@ -381,6 +407,9 @@ mod tests {
         fn is_preview_enabled(&self, _scope: Scope) -> bool {
             self.previous.as_ref().is_some_and(|p| p.preview)
         }
+        fn is_folders_enabled(&self, _scope: Scope) -> bool {
+            self.previous.as_ref().is_some_and(|p| p.folders)
+        }
         fn known_extensions(&self, _scope: Scope) -> Option<Vec<String>> {
             self.previous.as_ref().and_then(|p| p.known.clone())
         }
@@ -399,6 +428,9 @@ mod tests {
         fn register_preview_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()> {
             self.record(format!("register_preview_extension:{}:{ext}", tag(scope)))
         }
+        fn register_folders(&self, scope: Scope, _dll_path: &Path) -> io::Result<()> {
+            self.record(format!("register_folders:{}", tag(scope)))
+        }
         fn unregister_extension(&self, scope: Scope, ext: &'static str) -> io::Result<()> {
             self.record(format!("unregister_extension:{}:{ext}", tag(scope)))
         }
@@ -410,6 +442,9 @@ mod tests {
         }
         fn unregister_preview_clsid(&self, scope: Scope) -> io::Result<()> {
             self.record(format!("unregister_preview_clsid:{}", tag(scope)))
+        }
+        fn unregister_folders(&self, scope: Scope) -> io::Result<()> {
+            self.record(format!("unregister_folders:{}", tag(scope)))
         }
         fn notify_assoc_changed(&self) {
             *self.notify_called.borrow_mut() = true;
@@ -431,9 +466,10 @@ mod tests {
         // Both CLSIDs first, in thumbnail → preview order.
         assert_eq!(calls[0], "register_clsid:user");
         assert_eq!(calls[1], "register_preview_clsid:user");
-        // Then thumbnail + preview bindings for every extension, and
-        // the known-extension list last.
-        assert_eq!(calls.len(), 2 + registry::EXTENSIONS.len() * 2 + 1);
+        // Then thumbnail + preview bindings for every extension, the
+        // folders, and the known-extension list last.
+        assert_eq!(calls.len(), 2 + registry::EXTENSIONS.len() * 2 + 2);
+        assert_eq!(calls[calls.len() - 2], "register_folders:user");
         assert_eq!(calls.last().unwrap(), "record_known_extensions:user");
         for (i, &ext) in registry::EXTENSIONS.iter().enumerate() {
             assert_eq!(calls[2 + i * 2], format!("register_extension:user:{ext}"));
@@ -542,6 +578,13 @@ mod tests {
     }
 
     #[test]
+    fn install_returns_4_when_the_folder_binding_fails() {
+        let ops = MockCliOps::new().fail_on("register_folders:user");
+        assert_eq!(run_install(&ops), EXIT_EXTENSION_FAILED);
+        assert!(!*ops.notify_called.borrow());
+    }
+
+    #[test]
     fn install_returns_3_when_recording_known_extensions_fails() {
         let ops = MockCliOps::new().fail_on("record_known_extensions:user");
         assert_eq!(run_install(&ops), EXIT_CLSID_FAILED);
@@ -584,9 +627,27 @@ mod tests {
         assert!(calls.iter().all(|c| !c.starts_with("register_preview_")));
         assert_eq!(
             calls.len(),
-            1 + all.len() + 1,
-            "thumbnail CLSID, every thumbnail binding, known list"
+            1 + all.len() + 2,
+            "thumbnail CLSID, every thumbnail binding, folders, known list"
         );
+    }
+
+    #[test]
+    fn upgrade_enables_folders_once_and_then_keeps_the_choice() {
+        let all = registry::EXTENSIONS;
+        let with_folders = [all, &[registry::FOLDER_FEATURE]].concat();
+        let registers = |ops: MockCliOps| {
+            assert_eq!(run_install(&ops), EXIT_OK);
+            let calls = ops.calls.borrow();
+            calls.contains(&"register_folders:user".to_string())
+        };
+        let from = |known| MockCliOps::new().upgrading_from(all, true, known);
+        // Builds that never offered it.
+        assert!(registers(from(None)));
+        assert!(registers(from(Some(all))));
+        // Offered: off stays off, on stays on.
+        assert!(!registers(from(Some(&with_folders))));
+        assert!(registers(from(Some(&with_folders)).with_folders()));
     }
 
     #[test]
@@ -636,14 +697,16 @@ mod tests {
 
         let calls = ops.calls.borrow();
         // Per scope: thumbnail + preview unbind per extension, then
-        // both CLSID removals. Machine first (Scope::ALL order).
-        let per_scope = registry::EXTENSIONS.len() * 2 + 2;
+        // both CLSID removals and the folders. Machine first
+        // (Scope::ALL order).
+        let per_scope = registry::EXTENSIONS.len() * 2 + 3;
         assert_eq!(calls.len(), per_scope * 2);
         assert!(calls[..per_scope].iter().all(|c| c.contains(":machine")));
         assert!(calls[per_scope..].iter().all(|c| c.contains(":user")));
         for scope in ["machine", "user"] {
             assert!(calls.contains(&format!("unregister_clsid:{scope}")));
             assert!(calls.contains(&format!("unregister_preview_clsid:{scope}")));
+            assert!(calls.contains(&format!("unregister_folders:{scope}")));
             for &ext in registry::EXTENSIONS {
                 assert!(calls.contains(&format!("unregister_extension:{scope}:{ext}")));
                 assert!(calls.contains(&format!("unregister_preview_extension:{scope}:{ext}")));
@@ -655,7 +718,7 @@ mod tests {
     fn uninstall_reports_a_single_failure_without_stopping() {
         let ops = MockCliOps::new().fail_on("unregister_clsid:machine");
         assert_eq!(run_uninstall(&ops), EXIT_UNINSTALL_INCOMPLETE);
-        let per_scope = registry::EXTENSIONS.len() * 2 + 2;
+        let per_scope = registry::EXTENSIONS.len() * 2 + 3;
         assert_eq!(ops.calls.borrow().len(), per_scope * 2, "nothing skipped");
     }
 
@@ -672,6 +735,9 @@ mod tests {
             ops.fail_on
                 .borrow_mut()
                 .push(format!("unregister_preview_clsid:{scope}"));
+            ops.fail_on
+                .borrow_mut()
+                .push(format!("unregister_folders:{scope}"));
             for &ext in registry::EXTENSIONS {
                 ops.fail_on
                     .borrow_mut()
@@ -682,7 +748,7 @@ mod tests {
             }
         }
         assert_eq!(run_uninstall(&ops), EXIT_UNINSTALL_INCOMPLETE);
-        let per_scope = registry::EXTENSIONS.len() * 2 + 2;
+        let per_scope = registry::EXTENSIONS.len() * 2 + 3;
         assert_eq!(ops.calls.borrow().len(), per_scope * 2, "nothing skipped");
         assert!(*ops.notify_called.borrow());
         assert!(*ops.temp_files_removed.borrow());

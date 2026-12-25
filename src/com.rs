@@ -2,7 +2,8 @@
 //!
 //! - `ArcThumbClassFactory` implements `IClassFactory`. It is the thing
 //!   `DllGetClassObject` hands back, and its only job is to create
-//!   fresh `ArcThumbProvider` instances on demand.
+//!   fresh instances on demand, of `ArcThumbProvider` or of the folder
+//!   provider in `folder`.
 //!
 //! - `ArcThumbProvider` implements `IInitializeWithStream` (Explorer
 //!   gives us a stream over the target file) and `IThumbnailProvider`
@@ -139,8 +140,11 @@ pub const CLSID_ARCTHUMB_PROVIDER: GUID = GUID::from_u128(0x0F4F5659_D383_4945_A
 // IClassFactory
 // =============================================================================
 
+/// Makes objects of one class. `create` is the class's constructor.
 #[implement(IClassFactory)]
-pub struct ArcThumbClassFactory;
+pub struct ArcThumbClassFactory {
+    pub create: fn() -> IUnknown,
+}
 
 impl IClassFactory_Impl for ArcThumbClassFactory_Impl {
     fn CreateInstance(
@@ -159,10 +163,9 @@ impl IClassFactory_Impl for ArcThumbClassFactory_Impl {
 
         unsafe {
             *ppvobject = std::ptr::null_mut();
-            // Create a fresh provider and hand it to the caller under
+            // Create a fresh object and hand it to the caller under
             // whatever interface they asked for (QueryInterface).
-            let provider = ArcThumbProvider::default();
-            let unknown: IUnknown = provider.into();
+            let unknown = (self.create)();
             unknown.query(&*riid, ppvobject).ok()
         }
     }

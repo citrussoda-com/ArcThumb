@@ -16,8 +16,8 @@ pub const EXT_COUNT: usize = registry::EXTENSIONS.len();
 
 /// Settings + per-extension enable state. No "is the shell extension
 /// installed?" tracking here — installation is the installer's job,
-/// not the GUI's. The GUI only toggles per-extension bindings and the
-/// global preview-pane handler.
+/// not the GUI's. The GUI only toggles per-extension bindings, the
+/// global preview-pane handler and the folder thumbnails.
 #[derive(Debug, Clone)]
 pub struct UiModel {
     pub settings: Settings,
@@ -41,6 +41,9 @@ pub struct UiModel {
     /// (un)registers the CLSID and binds/unbinds *all* extensions in
     /// one batch.
     pub preview_enabled: bool,
+    /// `true` iff folders are bound to our folder thumbnail provider in
+    /// the active scope.
+    pub folders_enabled: bool,
 }
 
 impl UiModel {
@@ -52,12 +55,14 @@ impl UiModel {
         });
         let image_ext_enabled = image_ext_mask_to_vec(settings.enabled_image_exts_mask);
         let preview_enabled = registry::is_preview_enabled(scope);
+        let folders_enabled = registry::is_folders_enabled(scope);
         Self {
             settings,
             scope,
             ext_enabled,
             image_ext_enabled,
             preview_enabled,
+            folders_enabled,
         }
     }
 }

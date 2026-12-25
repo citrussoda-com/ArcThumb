@@ -265,6 +265,7 @@ fn push_model(window: &MainWindow, model: &UiModel) {
     });
     window.set_cover_mode(state::cover_mode_to_index(model.settings.cover_mode));
     window.set_enable_preview(model.preview_enabled);
+    window.set_enable_folders(model.folders_enabled);
     window.set_preview_layout(state::preview_layout_to_index(
         model.settings.preview_layout,
     ));
@@ -275,7 +276,7 @@ fn push_model(window: &MainWindow, model: &UiModel) {
 fn collect_from_ui(
     window: &MainWindow,
     lists: &ExtensionLists,
-) -> (Settings, [bool; EXT_COUNT], bool) {
+) -> (Settings, [bool; EXT_COUNT], bool, bool) {
     let ext_enabled = lists.archive.enabled_array::<EXT_COUNT>();
     let sort_order = if window.get_sort_index() == 0 {
         SortOrder::Natural
@@ -292,7 +293,12 @@ fn collect_from_ui(
         overlay_exts_mask: state::overlay_ext_vec_to_mask(&lists.overlay.enabled_vec()),
         preview_layout: state::preview_layout_from_index(window.get_preview_layout()),
     };
-    (settings, ext_enabled, window.get_enable_preview())
+    (
+        settings,
+        ext_enabled,
+        window.get_enable_preview(),
+        window.get_enable_folders(),
+    )
 }
 
 // =============================================================================
@@ -305,13 +311,15 @@ fn apply_changes(
     lists: &ExtensionLists,
 ) -> bool {
     let texts = window.global::<Texts>();
-    let (new_settings, new_ext_enabled, new_preview_enabled) = collect_from_ui(window, lists);
+    let (new_settings, new_ext_enabled, new_preview_enabled, new_folders_enabled) =
+        collect_from_ui(window, lists);
 
     let plan = apply::compute_apply_plan(
         &state.borrow(),
         new_settings,
         new_ext_enabled,
         new_preview_enabled,
+        new_folders_enabled,
     );
     // Mutate whichever hive the loaded model came from, so an Apply
     // on a per-machine install doesn't silently bifurcate into HKCU.
@@ -366,9 +374,14 @@ fn apply_shell(scope: Scope, shell: &[ApplyAction], texts: &Texts<'_>) -> bool {
     let outcome = apply::apply_plan(shell, &RealRegistryOps::new(scope));
     let failed = (!outcome.failed_extensions.is_empty())
         .then(|| format!("failed: {}", outcome.failed_extensions.join(", ")));
-    for detail in [&outcome.provider_error, &failed, &outcome.preview_error]
-        .into_iter()
-        .flatten()
+    for detail in [
+        &outcome.provider_error,
+        &failed,
+        &outcome.preview_error,
+        &outcome.folders_error,
+    ]
+    .into_iter()
+    .flatten()
     {
         message_box::error(
             &texts.get_app_title(),
@@ -599,6 +612,7 @@ impl Diagnosis {
         let mut model = self.model.borrow_mut();
         model.ext_enabled = fresh.ext_enabled;
         model.preview_enabled = fresh.preview_enabled;
+        model.folders_enabled = fresh.folders_enabled;
     }
 }
 
@@ -610,6 +624,9 @@ fn merge_registration(window: &MainWindow, lists: &ExtensionLists, old: &UiModel
     }
     if old.preview_enabled != fresh.preview_enabled {
         window.set_enable_preview(fresh.preview_enabled);
+    }
+    if old.folders_enabled != fresh.folders_enabled {
+        window.set_enable_folders(fresh.folders_enabled);
     }
 }
 
@@ -681,6 +698,7 @@ mod tests {
             scope: arcthumb::registry::Scope::PerUser,
             ext_enabled: ext,
             preview_enabled: true,
+            folders_enabled: true,
         }
     }
 
@@ -697,11 +715,12 @@ mod tests {
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &original);
-            let (settings, ext_enabled, preview) = collect_from_ui(&window, &lists);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
 
             assert_eq!(settings, original.settings, "settings round-trip");
             assert_eq!(ext_enabled, original.ext_enabled, "ext_enabled round-trip");
             assert_eq!(preview, original.preview_enabled, "preview round-trip");
+            assert_eq!(folders, original.folders_enabled, "folders round-trip");
         }
 
         // ---- overlay toggles push then collect intact -----------
@@ -718,13 +737,14 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &model);
-            let (collected, _, _) = collect_from_ui(&window, &lists);
+            let (collected, _, _, _) = collect_from_ui(&window, &lists);
             assert!(collected.overlay_border, "border toggle round-trips");
             assert!(collected.overlay_label, "label toggle round-trips");
         }
@@ -744,18 +764,19 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             lists.bind(&window);
             push_model(&window, &model);
 
-            let (collected, ext, _) = collect_from_ui(&window, &lists);
+            let (collected, ext, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(collected, settings, "overlay list round-trips");
 
             // Unticking .azw in the overlay grid changes the overlay
             // mask only; the registration list is a separate model.
             lists.overlay.toggle(10);
-            let (collected, ext_after, _) = collect_from_ui(&window, &lists);
+            let (collected, ext_after, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(
                 collected.overlay_exts_mask,
                 all & !(1u32 << 9) & !(1u32 << 10),
@@ -765,7 +786,7 @@ mod tests {
 
             // A reload from the registry snaps the grid back.
             lists.refresh_from(&model);
-            let (collected, _, _) = collect_from_ui(&window, &lists);
+            let (collected, _, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(collected.overlay_exts_mask, settings.overlay_exts_mask);
         }
 
@@ -783,18 +804,20 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &model);
-            let (settings, ext_enabled, preview) = collect_from_ui(&window, &lists);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
 
             assert_eq!(settings.sort_order, SortOrder::Alphabetical);
             assert_eq!(settings.cover_mode, CoverMode::Ignore);
             assert_eq!(ext_enabled, [true; EXT_COUNT]);
             assert!(!preview);
+            assert!(!folders);
         }
 
         // ---- preview dropdown round-trips every PreviewLayout ------
@@ -817,10 +840,11 @@ mod tests {
                     scope: arcthumb::registry::Scope::PerUser,
                     ext_enabled: [true; EXT_COUNT],
                     preview_enabled: true,
+                    folders_enabled: true,
                 };
                 let lists = ExtensionLists::from_model(&model);
                 push_model(&window, &model);
-                let (collected, _, _) = collect_from_ui(&window, &lists);
+                let (collected, _, _, _) = collect_from_ui(&window, &lists);
                 assert_eq!(collected.preview_layout, layout);
             }
         }
@@ -841,12 +865,13 @@ mod tests {
                     scope: arcthumb::registry::Scope::PerUser,
                     ext_enabled: [true; EXT_COUNT],
                     preview_enabled: false,
+                    folders_enabled: false,
                 };
                 let lists = ExtensionLists::from_model(&model);
                 window.set_extensions(lists.archive.as_model());
                 window.set_image_extensions(lists.image.as_model());
                 push_model(&window, &model);
-                let (collected, _, _) = collect_from_ui(&window, &lists);
+                let (collected, _, _, _) = collect_from_ui(&window, &lists);
                 assert_eq!(collected.cover_mode, mode, "cover_mode round-trip {mode:?}");
             }
         }
@@ -877,6 +902,7 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
@@ -901,6 +927,7 @@ mod tests {
                     Settings::default().enabled_image_exts_mask,
                 ),
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
@@ -909,7 +936,7 @@ mod tests {
             lists.archive.toggle(5); // .cb7
             lists.archive.toggle(12); // .azw3
 
-            let (_, ext, _) = collect_from_ui(&window, &lists);
+            let (_, ext, _, _) = collect_from_ui(&window, &lists);
             assert!(ext[5], ".cb7 should be on (index 5)");
             assert!(ext[12], ".azw3 should be on (index 12)");
             for (i, on) in ext.iter().enumerate() {
@@ -1097,16 +1124,18 @@ mod tests {
             push_model(&window, &old);
             lists.archive.toggle(1); // the user ticks .cbz
             window.set_sort_index(1);
+            window.set_enable_folders(false);
 
             let mut fresh = old.clone();
             fresh.ext_enabled[3] = true; // the repair bound .cbr
             merge_registration(&window, &lists, &old, &fresh);
 
-            let (settings, ext, preview) = collect_from_ui(&window, &lists);
+            let (settings, ext, preview, folders) = collect_from_ui(&window, &lists);
             assert!(ext[1] && ext[3]);
             assert!(ext[0] && ext[2] && ext[8]);
             assert_eq!(settings.sort_order, SortOrder::Alphabetical);
             assert!(preview);
+            assert!(!folders);
         }
 
         // ---- ok_callback_with_no_changes_produces_empty_plan ---
@@ -1120,8 +1149,8 @@ mod tests {
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
             push_model(&window, &model);
-            let (settings, ext_enabled, preview_enabled) = collect_from_ui(&window, &lists);
-            let plan = apply::compute_apply_plan(&model, settings, ext_enabled, preview_enabled);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
+            let plan = apply::compute_apply_plan(&model, settings, ext_enabled, preview, folders);
             assert!(
                 plan.is_empty(),
                 "round-trip with the same model should produce an empty plan, got {plan:?}"

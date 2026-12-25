@@ -1,10 +1,12 @@
 //! ArcThumb — Windows Shell Extension that shows the first image of an
 //! archive or the cover of an ebook.
 //!
-//! The DLL hosts two COM classes: a thumbnail provider
-//! (`IThumbnailProvider`, in `com`) and a preview pane handler
-//! (`IPreviewHandler`, in `preview`). Both read the file through
-//! `archive`, decode the image with `decode` and scale it with `resize`.
+//! The DLL hosts three COM classes: a thumbnail provider
+//! (`IThumbnailProvider`, in `com`), a preview pane handler
+//! (`IPreviewHandler`, in `preview`) and a thumbnail provider for folders
+//! (in `folder`). The first two read the file through `archive`, decode
+//! the image with `decode` and scale it with `resize`. The third puts
+//! what the first one made into a folder icon.
 //!
 //! This file holds the DLL exports. The crate is also built as a normal
 //! library for `arcthumb-config`, the settings GUI, which uses the
@@ -20,6 +22,8 @@ mod decode;
 mod ebook;
 pub mod elevation;
 mod failure;
+mod folder;
+mod folder_art;
 pub mod language;
 mod limits;
 mod log;
@@ -38,6 +42,7 @@ use windows::core::{GUID, HRESULT, Interface};
 
 pub use archive::remove_temp_files;
 pub use com::{CLSID_ARCTHUMB_PROVIDER, thumbnail_of_file};
+pub use folder::CLSID_ARCTHUMB_FOLDER;
 pub use preview::CLSID_ARCTHUMB_PREVIEW;
 
 /// COM error: "no class factory for the requested CLSID".
@@ -61,8 +66,8 @@ fn guard<F: FnOnce() -> HRESULT + std::panic::UnwindSafe>(f: F) -> HRESULT {
 /// Called by COM when a client asks this DLL for a class factory.
 ///
 /// Our job:
-/// 1. Check the requested CLSID is ours (we only host one class).
-/// 2. Hand back an `IClassFactory` that knows how to create `ArcThumbProvider`s.
+/// 1. Check the requested CLSID is one of ours.
+/// 2. Hand back an `IClassFactory` for that class.
 ///
 /// # Safety
 ///
@@ -92,7 +97,12 @@ pub unsafe extern "system" fn DllGetClassObject(
         }
         unsafe {
             if *rclsid == CLSID_ARCTHUMB_PROVIDER {
-                let factory: IClassFactory = com::ArcThumbClassFactory.into();
+                let create = || com::ArcThumbProvider::default().into();
+                let factory: IClassFactory = com::ArcThumbClassFactory { create }.into();
+                factory.query(&*riid, ppv)
+            } else if *rclsid == CLSID_ARCTHUMB_FOLDER {
+                let create = || folder::ArcThumbFolderProvider::default().into();
+                let factory: IClassFactory = com::ArcThumbClassFactory { create }.into();
                 factory.query(&*riid, ppv)
             } else if *rclsid == CLSID_ARCTHUMB_PREVIEW {
                 let factory: IClassFactory = preview::ArcThumbPreviewClassFactory.into();

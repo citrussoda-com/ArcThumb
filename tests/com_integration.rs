@@ -31,9 +31,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    COLORREF, FreeLibrary, HINSTANCE, HMODULE, HWND, LPARAM, RECT, S_OK, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, DeleteObject, GetDC, GetObjectW, GetPixel, HBITMAP, HGDIOBJ, ReleaseDC,
 };
@@ -176,15 +174,13 @@ fn make_test_zip_of(colors: &[COLORREF]) -> Vec<u8> {
     buf
 }
 
-/// RAII guard that calls `FreeLibrary` on drop, so a panicking test
-/// doesn't leak the loaded DLL handle.
-struct LoadedDll(HMODULE);
-impl Drop for LoadedDll {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = FreeLibrary(self.0);
-        }
-    }
+/// Load the DLL and keep it loaded until the process ends. COM hosts do
+/// the same, because `DllCanUnloadNow` always says no. The preview's
+/// window class outlives the DLL, so a second copy loaded later could not
+/// register it and `DoPreview` would fail.
+fn load_dll(path: &std::path::Path) -> HMODULE {
+    let wide = to_wide(path);
+    unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW failed")
 }
 
 /// RAII wrapper that calls `CoUninitialize` on drop.
@@ -232,9 +228,7 @@ fn end_to_end_thumbnail_via_dll() {
     );
 
     // ---- Step 1: load the DLL ----------------------------------
-    let wide = to_wide(&dll_path);
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW failed");
-    let _dll_guard = LoadedDll(module);
+    let module = load_dll(&dll_path);
 
     // ---- Step 2: resolve DllGetClassObject ---------------------
     let proc = unsafe { GetProcAddress(module, windows::core::s!("DllGetClassObject")) }
@@ -322,9 +316,7 @@ fn dll_get_class_object_rejects_unknown_clsid() {
     let _com = ComApartment::enter();
 
     let dll_path = locate_dll();
-    let wide = to_wide(&dll_path);
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW failed");
-    let _dll_guard = LoadedDll(module);
+    let module = load_dll(&dll_path);
 
     let proc = unsafe { GetProcAddress(module, windows::core::s!("DllGetClassObject")) }
         .expect("DllGetClassObject not exported");
@@ -347,9 +339,7 @@ fn dll_get_class_object_rejects_unknown_clsid() {
 #[test]
 fn dll_can_unload_now_returns_s_false() {
     let dll_path = locate_dll();
-    let wide = to_wide(&dll_path);
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW failed");
-    let _dll_guard = LoadedDll(module);
+    let module = load_dll(&dll_path);
 
     let proc = unsafe { GetProcAddress(module, windows::core::s!("DllCanUnloadNow")) }
         .expect("DllCanUnloadNow not exported");
@@ -365,9 +355,8 @@ fn dll_can_unload_now_returns_s_false() {
 // =============================================================================
 
 /// Helper that loads the DLL, resolves DllGetClassObject, and asks
-/// for the preview-handler class factory. Returns the loaded DLL
-/// guard and the IClassFactory so the caller can keep both alive.
-fn load_preview_factory() -> (LoadedDll, IClassFactory) {
+/// for the preview-handler class factory.
+fn load_preview_factory() -> IClassFactory {
     let dll_path = locate_dll();
     assert!(
         dll_path.exists(),
@@ -375,9 +364,7 @@ fn load_preview_factory() -> (LoadedDll, IClassFactory) {
         dll_path.display()
     );
 
-    let wide = to_wide(&dll_path);
-    let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.expect("LoadLibraryW failed");
-    let dll_guard = LoadedDll(module);
+    let module = load_dll(&dll_path);
 
     let proc = unsafe { GetProcAddress(module, windows::core::s!("DllGetClassObject")) }
         .expect("DllGetClassObject not exported");
@@ -393,8 +380,7 @@ fn load_preview_factory() -> (LoadedDll, IClassFactory) {
     };
     assert_eq!(hr, S_OK, "DllGetClassObject(preview) failed: {hr:?}");
     assert!(!factory_ptr.is_null(), "preview factory pointer is null");
-    let factory: IClassFactory = unsafe { IClassFactory::from_raw(factory_ptr) };
-    (dll_guard, factory)
+    unsafe { IClassFactory::from_raw(factory_ptr) }
 }
 
 /// Build a hidden top-level window we can use as the preview pane's
@@ -467,7 +453,7 @@ fn wait_for_pixel(hwnd: HWND, x: i32, y: i32, expected: COLORREF) -> COLORREF {
 #[test]
 fn preview_class_factory_creates_handler() {
     let _com = ComApartment::enter();
-    let (_dll, factory) = load_preview_factory();
+    let factory = load_preview_factory();
 
     // CreateInstance should return an IUnknown that can be cast to
     // each of the four interfaces our preview handler implements.
@@ -482,7 +468,7 @@ fn preview_class_factory_creates_handler() {
 #[test]
 fn preview_handler_end_to_end() {
     let _com = ComApartment::enter();
-    let (_dll, factory) = load_preview_factory();
+    let factory = load_preview_factory();
 
     // Get the four interfaces.
     let unknown: windows::core::IUnknown =
@@ -560,7 +546,7 @@ fn preview_handler_end_to_end() {
 #[test]
 fn preview_lists_every_image_and_opens_them() {
     let _com = ComApartment::enter();
-    let (_dll, factory) = load_preview_factory();
+    let factory = load_preview_factory();
     let unknown: windows::core::IUnknown =
         unsafe { factory.CreateInstance(None).expect("CreateInstance failed") };
     let preview: IPreviewHandler = unknown.cast().expect("IPreviewHandler");
@@ -634,7 +620,7 @@ fn preview_lists_every_image_and_opens_them() {
 #[test]
 fn preview_says_why_there_is_nothing_to_show() {
     let _com = ComApartment::enter();
-    let (_dll, factory) = load_preview_factory();
+    let factory = load_preview_factory();
     let unknown: windows::core::IUnknown =
         unsafe { factory.CreateInstance(None).expect("CreateInstance failed") };
     let preview: IPreviewHandler = unknown.cast().expect("IPreviewHandler");
@@ -686,7 +672,7 @@ fn preview_says_why_there_is_nothing_to_show() {
 #[test]
 fn preview_handler_unload_is_safe_without_dopreview() {
     let _com = ComApartment::enter();
-    let (_dll, factory) = load_preview_factory();
+    let factory = load_preview_factory();
 
     let unknown: windows::core::IUnknown =
         unsafe { factory.CreateInstance(None).expect("CreateInstance failed") };

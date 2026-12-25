@@ -41,6 +41,11 @@
 ; Pre-uninstall: silently calls `arcthumb-config.exe --uninstall`,
 ; which best-effort cleans both HKCU and HKLM and deletes leftover
 ; temp files, then removes files. User settings are kept.
+;
+; Explorer keeps arcthumb.dll loaded for the folder thumbnails. Windows
+; lets a loaded DLL be renamed but not replaced, so [Code] moves it out
+; of the way before an upgrade and before uninstalling. Without that,
+; setup would have to close Explorer.
 
 #define MyAppName       "ArcThumb"
 #define MyAppVersion    "0.7.2"
@@ -134,6 +139,85 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall"; \
 [Code]
 var
   SupportNoteBuilt: Boolean;
+  // Where PrepareToInstall put the installed DLL, or empty.
+  MovedDll: String;
+
+// Delete the DLLs that earlier upgrades moved aside. One that is still
+// loaded stays until the next upgrade or the uninstall.
+procedure DeleteMovedDlls;
+var
+  Found: TFindRec;
+begin
+  if FindFirst(ExpandConstant('{app}\arcthumb.old*.dll'), Found) then
+  try
+    repeat
+      DeleteFile(ExpandConstant('{app}\') + Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+// Runs before setup looks for files that are in use.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Dll: String;
+  I: Integer;
+begin
+  Result := '';
+  Dll := ExpandConstant('{app}\arcthumb.dll');
+  if not FileExists(Dll) then
+    Exit;
+  DeleteMovedDlls;
+  I := 1;
+  while FileExists(ExpandConstant('{app}\arcthumb.old') + IntToStr(I) + '.dll') do
+    I := I + 1;
+  MovedDll := ExpandConstant('{app}\arcthumb.old') + IntToStr(I) + '.dll';
+  if not RenameFile(Dll, MovedDll) then
+    MovedDll := '';
+end;
+
+// Put the DLL back if setup stopped before installing the new one.
+procedure DeinitializeSetup;
+var
+  Dll: String;
+begin
+  if MovedDll = '' then
+    Exit;
+  Dll := ExtractFilePath(MovedDll) + 'arcthumb.dll';
+  if not FileExists(Dll) then
+    RenameFile(MovedDll, Dll);
+end;
+
+// Get a DLL out of the program folder, so that the folder can go away
+// even while Explorer has the DLL loaded.
+procedure RemoveDll(const Name: String);
+var
+  Target: String;
+begin
+  if DeleteFile(ExpandConstant('{app}\') + Name) then
+    Exit;
+  Target := GenerateUniqueName(GetTempDir, '.dll');
+  if RenameFile(ExpandConstant('{app}\') + Name, Target) and IsAdmin then
+    // Delete it at the next restart. Only administrators can ask for that.
+    RestartReplace(Target, '');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Found: TFindRec;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if FindFirst(ExpandConstant('{app}\arcthumb*.dll'), Found) then
+  try
+    repeat
+      RemoveDll(Found.Name);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
 
 // Open the support page in the user's default browser. "AsOriginalUser"
 // matters for per-machine installs: setup runs elevated there, and we
@@ -215,6 +299,7 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  DeleteMovedDlls;
   if IsAdminInstallMode then
     Params := '--install --scope machine'
   else
