@@ -249,7 +249,12 @@ impl RegistryOps for RealRegistryOps {
 
     fn register_provider(&self) -> std::io::Result<()> {
         let dll = dll_path::resolve_dll_path().map_err(std::io::Error::other)?;
-        registry::register_clsid(self.scope, &dll)
+        registry::register_clsid(self.scope, &dll)?;
+        // The folder handler has its own copy of the DLL's path.
+        if registry::is_folders_enabled(self.scope) {
+            registry::register_folders(self.scope, &dll)?;
+        }
+        Ok(())
     }
 
     // An extension's checkbox covers both handlers: the preview pane

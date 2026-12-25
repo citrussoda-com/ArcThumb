@@ -384,7 +384,6 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             }
 
             // 4. Create the child window if we don't have one yet.
-            // An existing one is reused and was invalidated above.
             self.ensure_child_window()?;
             Ok(())
         })
@@ -526,8 +525,13 @@ impl ArcThumbPreviewHandler_Impl {
         if self.child_hwnd.get().is_invalid() {
             self.create_child_window()?;
         }
-        self.theme_scroll_bar(self.child_hwnd.get());
-        Ok(self.child_hwnd.get())
+        let hwnd = self.child_hwnd.get();
+        self.theme_scroll_bar(hwnd);
+        // A reused window may have been painted while the file was read.
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+        Ok(hwnd)
     }
 
     fn create_child_window(&self) -> Result<()> {
@@ -575,9 +579,6 @@ impl ArcThumbPreviewHandler_Impl {
         })?;
 
         self.child_hwnd.set(hwnd);
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, true);
-        }
         Ok(())
     }
 }

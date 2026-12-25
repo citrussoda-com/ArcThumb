@@ -47,7 +47,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE,
     PeekMessageW, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, WINDOW_EX_STYLE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WS_POPUP,
 };
 use windows::core::{GUID, HRESULT, Interface, PCWSTR, w};
 
@@ -589,6 +589,11 @@ fn preview_lists_every_image_and_opens_them() {
     assert_eq!(wait_for_centre(child, GREEN), GREEN, "next image");
     send(WM_KEYDOWN, VK_RIGHT, 0);
     assert_eq!(wait_for_centre(child, RED), RED, "around the end");
+    // A touchpad sends a notch of the wheel (120) in small steps.
+    for _ in 0..3 {
+        send(WM_MOUSEWHEEL, (-40i16 as u16 as usize) << 16, 0);
+    }
+    assert_eq!(wait_for_centre(child, BLUE), BLUE, "one image per notch");
     send(WM_KEYDOWN, VK_ESCAPE, 0);
     assert_eq!(wait_for_pixel(child, 315, 65, GREEN), GREEN, "list again");
 

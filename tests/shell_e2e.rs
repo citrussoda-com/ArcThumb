@@ -452,14 +452,17 @@ impl Drop for Loaded {
     }
 }
 
-/// The version shown under Settings > Apps.
-fn installed_version(scope: Scope) -> String {
-    let hive = match scope {
+fn hive_of(scope: Scope) -> RegKey {
+    RegKey::predef(match scope {
         Scope::PerMachine => HKEY_LOCAL_MACHINE,
         Scope::PerUser => HKEY_CURRENT_USER,
-    };
+    })
+}
+
+/// The version shown under Settings > Apps.
+fn installed_version(scope: Scope) -> String {
     // AppId from installer/arcthumb.iss.
-    RegKey::predef(hive)
+    hive_of(scope)
         .open_subkey(
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{DFE16BE0-6554-4F21-BB11-51601FD3FEC8}_is1",
         )
@@ -547,7 +550,6 @@ fn windows_of(pid: u32) -> Vec<(String, String)> {
 // Tests
 // =============================================================================
 
-/// The release build, packed and installed the way users get it.
 /// The settings window asks Windows which handler it uses for a type.
 /// Checks the answers with ArcThumb in place and with another program's
 /// handler, bound to the extension or to the file type's ProgID.
@@ -609,6 +611,7 @@ fn windows_reports_the_handler_in_use() {
     assert_eq!(by_progid.as_deref(), Some(OTHER));
 }
 
+/// The release build, packed and installed the way users get it.
 #[test]
 #[ignore = "installs and uninstalls ArcThumb"]
 fn installer_installs_upgrades_and_uninstalls() {
@@ -663,6 +666,22 @@ fn installer_installs_upgrades_and_uninstalls() {
         }
 
         run(&config, &["--apply-shell", scope_arg, "+folders"]);
+        // "Register again" in the Diagnosis tab, after the DLL has moved.
+        let folder_dll = hive_of(scope)
+            .open_subkey_with_flags(
+                format!(
+                    r"Software\Classes\CLSID\{}\InprocServer32",
+                    registry::FOLDER_CLSID_STR
+                ),
+                winreg::enums::KEY_READ | winreg::enums::KEY_WRITE,
+            )
+            .expect("open the folder handler");
+        folder_dll.set_value("", &r"C:\moved\arcthumb.dll").unwrap();
+        run(&config, &["--apply-shell", scope_arg, "+provider"]);
+        let repaired: String = folder_dll.get_value("").unwrap();
+        assert_eq!(Path::new(&repaired), dir.join("arcthumb.dll"), "{scope:?}");
+        drop(folder_dll);
+
         run_uninstaller(&dir);
         assert!(!registry::is_folders_enabled(scope), "{scope:?}");
         assert!(

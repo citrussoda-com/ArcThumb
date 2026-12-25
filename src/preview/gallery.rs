@@ -71,7 +71,12 @@ pub(super) struct Gallery {
     open: Option<(usize, bool)>,
     /// Where the mouse button went down.
     pressed: Option<Target>,
+    /// Wheel movement that hasn't added up to a notch yet. Touchpads send
+    /// many small steps.
+    wheel: i32,
     loader: Loader,
+    /// The loader is finished: requests are no longer answered.
+    ended: bool,
 }
 
 impl Gallery {
@@ -107,7 +112,9 @@ impl Gallery {
             scroll: 0,
             open: None,
             pressed: None,
+            wheel: 0,
             loader: Loader::start(window, input, settings, todo),
+            ended: false,
         }
     }
 
@@ -415,7 +422,17 @@ pub(super) fn handle_message(
         WM_MOUSEWHEEL => {
             let delta = i32::from(high(wparam.0) as i16);
             if open.is_some() {
-                step(hwnd, this, delta < 0);
+                let notches = {
+                    let mut gallery = this.gallery.borrow_mut();
+                    let gallery = gallery.as_mut()?;
+                    gallery.wheel += delta;
+                    let notches = gallery.wheel / WHEEL_NOTCH;
+                    gallery.wheel %= WHEEL_NOTCH;
+                    notches
+                };
+                for _ in 0..notches.abs() {
+                    step(hwnd, this, notches < 0);
+                }
             } else {
                 let row = this.gallery.borrow().as_ref()?.grid(hwnd).row();
                 scroll_by(hwnd, this, -delta * row / WHEEL_NOTCH);
@@ -564,7 +581,10 @@ fn open_image(hwnd: HWND, this: &ArcThumbPreviewHandler, index: Option<usize>) {
     *this.source.borrow_mut() = None;
     *this.cache.borrow_mut() = None;
     if let Some(gallery) = this.gallery.borrow_mut().as_mut() {
-        gallery.open = index.map(|index| (index, false));
+        if gallery.open.is_none() {
+            gallery.wheel = 0;
+        }
+        gallery.open = index.map(|index| (index, gallery.ended));
         if let Some(index) = index {
             let client = client_rect(hwnd);
             let size = client.w.max(client.h).max(1) as u32;
@@ -608,6 +628,7 @@ fn take_loaded(hwnd: HWND, this: &ArcThumbPreviewHandler) {
             },
             Loaded::Large(..) => {}
             Loaded::Ended => {
+                gallery.ended = true;
                 for tile in &mut gallery.tiles {
                     if matches!(tile, Tile::Loading) {
                         *tile = Tile::Failed;
