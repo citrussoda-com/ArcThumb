@@ -61,6 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, GUID, IUnknown, Interface, PCWSTR, Ref, Result, implement, w};
 
 use crate::archive::Contents;
+use crate::failure::Failure;
 use crate::settings::{CoverMode, PreviewLayout, Settings};
 use crate::{alog, archive, decode, limits, settings, stream::ComStreamReader};
 
@@ -149,6 +150,8 @@ pub struct ArcThumbPreviewHandler {
     /// The list of images, for an archive that has several. While it is
     /// set, `source` and `cache` belong to the image opened from it.
     gallery: RefCell<Option<Gallery>>,
+    /// Why there is nothing to show, if so. Painted in its place.
+    failure: Cell<Option<Failure>>,
     /// The colours to draw with, looked up for every file.
     colors: Cell<Colors>,
 }
@@ -325,6 +328,7 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             *self.source.borrow_mut() = None;
             *self.cache.borrow_mut() = None;
             *self.gallery.borrow_mut() = None;
+            self.failure.set(None);
             self.colors.set(Colors::current());
             let child = self.child_hwnd.get();
             if !child.is_invalid() {
@@ -338,32 +342,48 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             // the archive has several. Whatever goes wrong here, the
             // cover may still be fine.
             let settings = settings::current();
+            let mut list_failure = None;
             if settings.preview_layout != PreviewLayout::Cover {
                 match self.show_images(&stream, &settings) {
                     Ok(true) => return Ok(()),
                     Ok(false) => {}
-                    Err(e) => alog!("Preview: no list: {e}"),
+                    Err(e) => {
+                        alog!("Preview: no list: {e}");
+                        list_failure = Some(Failure::of(&*e));
+                    }
                 }
             }
 
             // 3. Show the cover, picked and decoded like the thumbnail.
             let reader = ComStreamReader::new(stream);
-            let first = archive::decode_first_image(reader, &settings, decode::decode_with_limits)
-                .map_err(|e| {
+            match archive::decode_first_image(reader, &settings, decode::decode_with_limits) {
+                Ok(first) => {
+                    let (name, img) = (first.name, first.image);
+                    alog!(
+                        "Preview: decoded {}x{} from {}",
+                        img.width(),
+                        img.height(),
+                        name
+                    );
+                    *self.source.borrow_mut() = Some(img);
+                }
+                // Reported to the user and not to Explorer, which would
+                // leave the pane blank.
+                Err(e) => {
                     alog!("Preview: no image: {e}");
-                    windows::core::Error::from_hresult(E_FAIL)
-                })?;
-            let (name, img) = (first.name, first.image);
-            alog!(
-                "Preview: decoded {}x{} from {}",
-                img.width(),
-                img.height(),
-                name
-            );
-            *self.source.borrow_mut() = Some(img);
+                    let failure = match Failure::of(&*e) {
+                        // The list also tries the images that "cover
+                        // only" leaves out, so it knows better.
+                        Failure::NoImages if settings.cover_mode == CoverMode::Only => {
+                            list_failure.unwrap_or(Failure::NoCover)
+                        }
+                        failure => failure,
+                    };
+                    self.failure.set(Some(failure));
+                }
+            }
 
             // 4. Create the child window if we don't have one yet.
-            // An existing one is reused and was invalidated above.
             self.ensure_child_window()?;
             Ok(())
         })
@@ -384,6 +404,7 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
             *self.cache.borrow_mut() = None;
             *self.source.borrow_mut() = None;
             *self.stream.borrow_mut() = None;
+            self.failure.set(None);
             Ok(())
         });
         Ok(())
@@ -421,9 +442,9 @@ impl IPreviewHandler_Impl for ArcThumbPreviewHandler_Impl {
 
 impl ArcThumbPreviewHandler_Impl {
     /// Show all images of the archive in `stream`, or the only one it
-    /// has. Returns `false` if that is not possible and the cover should
-    /// be shown instead: for ebooks, and if none of the first images can
-    /// be decoded.
+    /// has. Returns `false` for ebooks and archives without images, and an
+    /// error if none of the first images can be decoded. The cover should
+    /// be shown instead then.
     fn show_images(
         &self,
         stream: &IStream,
@@ -442,7 +463,8 @@ impl ArcThumbPreviewHandler_Impl {
         let total = contents.len();
 
         // Decode the first image here, so that something is on screen
-        // from the start and Explorer is told if there is nothing.
+        // from the start.
+        let mut last_error = None;
         let mut decode_at = |index: usize| {
             let (name, bytes) = contents.read(index)?;
             if total == 1 {
@@ -453,12 +475,15 @@ impl ArcThumbPreviewHandler_Impl {
         };
         let first = (0..total.min(limits::MAX_DECODE_ATTEMPTS)).find_map(|index| {
             decode_at(index)
-                .inspect_err(|e| alog!("Preview: image {index}: {e}"))
+                .map_err(|e| {
+                    alog!("Preview: image {index}: {e}");
+                    last_error = Some(e);
+                })
                 .ok()
                 .map(|image| (index, image))
         });
         let Some((first_index, first)) = first else {
-            return Ok(false);
+            return last_error.map_or(Ok(false), Err);
         };
         alog!("Preview: {total} images");
         if total == 1 {
@@ -500,8 +525,13 @@ impl ArcThumbPreviewHandler_Impl {
         if self.child_hwnd.get().is_invalid() {
             self.create_child_window()?;
         }
-        self.theme_scroll_bar(self.child_hwnd.get());
-        Ok(self.child_hwnd.get())
+        let hwnd = self.child_hwnd.get();
+        self.theme_scroll_bar(hwnd);
+        // A reused window may have been painted while the file was read.
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, true);
+        }
+        Ok(hwnd)
     }
 
     fn create_child_window(&self) -> Result<()> {
@@ -549,9 +579,6 @@ impl ArcThumbPreviewHandler_Impl {
         })?;
 
         self.child_hwnd.set(hwnd);
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, true);
-        }
         Ok(())
     }
 }

@@ -7,10 +7,10 @@ use image::DynamicImage;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, DEFAULT_CHARSET,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, FW_NORMAL, HDC, HGDIOBJ, IntersectClipRect,
-    InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject, DrawTextW, FW_NORMAL, HDC, HGDIOBJ,
+    IntersectClipRect, InvalidateRect, OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, RestoreDC, SaveDC,
+    ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
@@ -31,6 +31,7 @@ use super::layout::{Grid, Rect, Single, crop, px};
 use super::loader::{Input, Loaded, Loader, WM_LOADED, shrink};
 use super::render::{CachedBitmap, Colors, client_rect, colorref, fill, fit_inside, to_win32};
 use super::text::Text;
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::{PreviewLayout, Settings};
 
@@ -70,7 +71,12 @@ pub(super) struct Gallery {
     open: Option<(usize, bool)>,
     /// Where the mouse button went down.
     pressed: Option<Target>,
+    /// Wheel movement that hasn't added up to a notch yet. Touchpads send
+    /// many small steps.
+    wheel: i32,
     loader: Loader,
+    /// The loader is finished: requests are no longer answered.
+    ended: bool,
 }
 
 impl Gallery {
@@ -106,7 +112,9 @@ impl Gallery {
             scroll: 0,
             open: None,
             pressed: None,
+            wheel: 0,
             loader: Loader::start(window, input, settings, todo),
+            ended: false,
         }
     }
 
@@ -154,40 +162,12 @@ impl Gallery {
 
     pub fn paint(&self, hwnd: HWND, hdc: HDC, client: Rect, colors: Colors) {
         let dpi = dpi(hwnd);
-        let saved = unsafe { SaveDC(hdc) };
-        let font = unsafe {
-            CreateFontW(
-                -px(FONT_SIZE, dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                self.text.font(),
-            )
-        };
-        unsafe {
-            SelectObject(hdc, HGDIOBJ(font.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, colorref(colors.text));
-        }
-        match self.open {
+        with_font(hdc, dpi, self.text, colors, || match self.open {
             Some((index, failed)) => {
                 self.paint_single(hdc, single(hwnd, client), dpi, colors, index, failed)
             }
             None => self.paint_grid(hwnd, hdc, dpi, colors),
-        }
-        unsafe {
-            let _ = RestoreDC(hdc, saved);
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        }
+        });
     }
 
     fn paint_grid(&self, hwnd: HWND, hdc: HDC, dpi: u32, colors: Colors) {
@@ -336,6 +316,60 @@ fn centred(w: i32, h: i32, area: Rect) -> Rect {
     }
 }
 
+/// Run `draw` with the font and colour of the pane's texts selected.
+fn with_font(hdc: HDC, dpi: u32, text: Text, colors: Colors, draw: impl FnOnce()) {
+    let saved = unsafe { SaveDC(hdc) };
+    let font = unsafe {
+        CreateFontW(
+            -px(FONT_SIZE, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            text.font(),
+        )
+    };
+    unsafe {
+        SelectObject(hdc, HGDIOBJ(font.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, colorref(colors.text));
+    }
+    draw();
+    unsafe {
+        let _ = RestoreDC(hdc, saved);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+
+/// Say in the middle of the pane why there is nothing to see. Wraps if
+/// the pane is narrow.
+pub(super) fn paint_failure(hwnd: HWND, hdc: HDC, client: Rect, colors: Colors, failure: Failure) {
+    let dpi = dpi(hwnd);
+    let text = Text::current();
+    let mut message: Vec<u16> = text.failure(failure).encode_utf16().collect();
+    let margin = px(10, dpi);
+    let mut area = Rect {
+        x: margin,
+        w: (client.w - 2 * margin).max(1),
+        ..client
+    };
+    with_font(hdc, dpi, text, colors, || {
+        let format = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
+        let mut measured = to_win32(area);
+        let height = unsafe { DrawTextW(hdc, &mut message, &mut measured, format | DT_CALCRECT) };
+        area.y += (client.h - height).max(0) / 2;
+        unsafe { DrawTextW(hdc, &mut message, &mut to_win32(area), format) };
+    });
+}
+
 fn draw_text(hdc: HDC, text: &str, area: Rect, align: DRAW_TEXT_FORMAT) {
     let mut text: Vec<u16> = text.encode_utf16().collect();
     let format = align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
@@ -388,7 +422,17 @@ pub(super) fn handle_message(
         WM_MOUSEWHEEL => {
             let delta = i32::from(high(wparam.0) as i16);
             if open.is_some() {
-                step(hwnd, this, delta < 0);
+                let notches = {
+                    let mut gallery = this.gallery.borrow_mut();
+                    let gallery = gallery.as_mut()?;
+                    gallery.wheel += delta;
+                    let notches = gallery.wheel / WHEEL_NOTCH;
+                    gallery.wheel %= WHEEL_NOTCH;
+                    notches
+                };
+                for _ in 0..notches.abs() {
+                    step(hwnd, this, notches < 0);
+                }
             } else {
                 let row = this.gallery.borrow().as_ref()?.grid(hwnd).row();
                 scroll_by(hwnd, this, -delta * row / WHEEL_NOTCH);
@@ -537,7 +581,10 @@ fn open_image(hwnd: HWND, this: &ArcThumbPreviewHandler, index: Option<usize>) {
     *this.source.borrow_mut() = None;
     *this.cache.borrow_mut() = None;
     if let Some(gallery) = this.gallery.borrow_mut().as_mut() {
-        gallery.open = index.map(|index| (index, false));
+        if gallery.open.is_none() {
+            gallery.wheel = 0;
+        }
+        gallery.open = index.map(|index| (index, gallery.ended));
         if let Some(index) = index {
             let client = client_rect(hwnd);
             let size = client.w.max(client.h).max(1) as u32;
@@ -581,6 +628,7 @@ fn take_loaded(hwnd: HWND, this: &ArcThumbPreviewHandler) {
             },
             Loaded::Large(..) => {}
             Loaded::Ended => {
+                gallery.ended = true;
                 for tile in &mut gallery.tiles {
                     if matches!(tile, Tile::Loading) {
                         *tile = Tile::Failed;

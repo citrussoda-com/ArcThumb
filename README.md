@@ -25,9 +25,10 @@ No pressure. Starring the repo or sending a clear bug report is worth just as mu
 
 - Shows the first image (or the cover, if one is identifiable) from an archive as the file's thumbnail in Explorer.
 - For ebooks, parses the format-specific metadata so the right cover is picked instead of an arbitrary embedded image. EPUB uses the OPF manifest, FB2 uses the `<coverpage>` reference, and MOBI/AZW/AZW3 use the EXTH 201 CoverOffset record.
-- Lists the images inside an archive in Explorer's preview pane (`Alt+P`), so you can see what it holds without opening it. Click one to enlarge it. Ebooks show their cover.
+- Shows an image on folders that hold ZIP, RAR, 7Z or TAR files, the way Windows does for folders of pictures.
+- Lists the images inside an archive in Explorer's preview pane (`Alt+P`), so you can see what it holds without opening it. Click one to enlarge it. Ebooks show their cover. If there is nothing to show, the pane says why, for example that the archive is protected by a password.
 - Can bake an identification overlay into archive thumbnails — a format-coloured border and a corner label (`CBZ`, `EPUB`, …) — so archives stand out from plain images. Off by default.
-- Provides a small configuration GUI (`arcthumb-config.exe`) for toggling extensions, sort order, cover-name preference, the preview pane, the identification overlay, and the UI language.
+- Provides a small configuration GUI (`arcthumb-config.exe`) for toggling extensions, sort order, cover-name preference, folder images, the preview pane, the identification overlay, and the UI language.
 - Installs per-user under `%LOCALAPPDATA%\Programs\ArcThumb` by default with no admin rights. Run the installer elevated to install machine-wide under `%ProgramFiles%\ArcThumb` instead — required when Explorer runs at high integrity, such as Windows Sandbox.
 - Wraps every COM entry point in `catch_unwind`, so a panic in the decoder cannot crash Explorer or `prevhost.exe`.
 
@@ -71,6 +72,7 @@ Open **ArcThumb Configuration** from the Start menu.
 - **Image formats used for thumbnails** chooses which image formats (JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, JPEG XL) are eligible when picking a thumbnail from inside an archive. Disabling a format causes ArcThumb to skip files with that extension. This setting does not affect ebooks (EPUB, FB2, MOBI), which use their own metadata to locate the cover.
 - **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for numbered images.
 - **Cover image** controls how ArcThumb treats files named `cover.*`, `folder.*`, `thumb.*`, `thumbnail.*`, or `front.*` (matched without regard to case). *Use cover if present, else first page* is the default: it picks one of those names when the archive has one and otherwise falls back to sort order. *Cover only* uses one of those names and shows no thumbnail at all when none exists, so an unrelated ZIP that happens to contain a stray image keeps the plain archive icon instead of borrowing it as a cover. *Always use first page* ignores the names and takes the first image by sort order.
+- **Show an image from the archives inside on folders** puts an archive's thumbnail on the icon of the folder it is in. The first archive by name that has a thumbnail is used, among the enabled extensions. Folders that also hold pictures, videos or other files Windows can show keep the image Windows picks, and folders with their own icon keep that. Folders of CBZ or EPUB files get their image from Windows even with this off.
 - **Enable preview pane** is a single switch that registers or unregisters the `IPreviewHandler` for every enabled extension at once.
 - The dropdown below it chooses what the pane shows for an archive with several images. *List of images* is the default. *Cover and a small list of images* puts the cover on top. *Cover only* shows the same image as the thumbnail. The list holds the first 300 images. In a RAR or a solid 7z the images have to be unpacked in order, so the later ones take longer to appear. Ebooks always show just their cover.
 - **Mark archives with a coloured border** draws a frame around the thumbnail, coloured by format family (one colour for compressed archives, another for ebooks). It makes an archive cover easy to tell apart from a plain image.
@@ -149,6 +151,8 @@ Remove-Item -Path "$env:LOCALAPPDATA\Programs\ArcThumb" -Recurse -Force -ErrorAc
 # this, but if it errored mid-run there can be leftovers).
 Remove-Item -Path "HKCU:\Software\Classes\CLSID\{0F4F5659-D383-4945-A534-01E1EED1D23F}" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item -Path "HKCU:\Software\Classes\CLSID\{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "HKCU:\Software\Classes\CLSID\{62484A13-92B3-495B-9D22-C4DF373E55B7}" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "HKCU:\Software\Classes\Directory\ShellEx\{E357FCCD-A995-4576-B01F-234630154E96}" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\PreviewHandlers" -Name "{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}" -ErrorAction SilentlyContinue
 
 Start-Process explorer
@@ -228,6 +232,8 @@ If you change `assets/icon.png`, run `cargo run --example make_icon` to rebuild 
 
 ## Troubleshooting
 
+Start with the **Diagnosis** tab of the configuration GUI (Start menu → ArcThumb Configuration). It checks ArcThumb's registration, file types another program has taken over, the preview pane and Windows' own thumbnail setting, and offers a repair where there is one. If only some files are affected, choose one there: ArcThumb makes its thumbnail on the spot and tells you if Windows blocks its preview because it was downloaded from the internet. **Copy result** gives you a summary to paste into a bug report.
+
 ### Thumbnails don't update after installing
 
 Windows caches thumbnails in `thumbcache_*.db`, including the "this file has no thumbnail" answer. If you opened a folder of archives before installing ArcThumb, the cached negative result will keep showing instead of the new thumbnail. The easiest fix is the **Regenerate thumbnails** button in the configuration GUI (Start menu → ArcThumb Configuration). It does the equivalent of:
@@ -258,12 +264,15 @@ Get-Content "$env:TEMP\arcthumb.log"
 
 ## How it's put together
 
-ArcThumb ships two COM classes inside one DLL:
+ArcThumb ships three COM classes inside one DLL:
 
 | Class | CLSID | Purpose |
 |---|---|---|
-| `ArcThumbProvider` | `{0F4F5659-...}` | `IThumbnailProvider`, hosted in Explorer |
+| `ArcThumbProvider` | `{0F4F5659-...}` | `IThumbnailProvider`, hosted in the `dllhost.exe` COM Surrogate |
 | `ArcThumbPreviewHandler` | `{8C7C1E5F-...}` | `IPreviewHandler`, hosted in `prevhost.exe` |
+| `ArcThumbFolderProvider` | `{62484A13-...}` | `IThumbnailProvider` for folders, hosted in Explorer itself |
+
+The folder provider has to run inside Explorer, because Windows' separate thumbnail process only accepts handlers that read a file. It never opens an archive there. It asks the shell for the archive's thumbnail and draws that into the folder icon.
 
 By default both register under `HKCU`, so installing and removing ArcThumb never touches the machine-wide registry. Running the installer elevated registers under `HKLM` instead, which is required when Explorer runs at high integrity (Windows Sandbox, some enterprise lockdowns) because that Explorer ignores HKCU CLSIDs by Microsoft's COM-hijacking defence. Uninstall best-effort cleans both hives.
 
@@ -275,7 +284,6 @@ The Inno Setup installer does not write any CLSID keys directly. It runs `arcthu
 - Animated GIF and animated WebP show only the first frame.
 - Encrypted archives are not supported.
 - Very large archives are skipped by safety limits: ZIP and 7z handle files of any practical size, TAR and RAR are capped at 2 GiB, and image decoding stops at 512 MiB to defend against decompression bombs.
-- The preview pane shows the cover image only. There is no multi-image gallery view.
 
 ## License
 

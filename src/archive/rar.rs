@@ -2,6 +2,8 @@
 //! library only accepts file paths.
 
 use std::error::Error;
+use std::ffi::c_void;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -10,12 +12,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use unrar::Archive;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppDataLow, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
-use super::{Deliver, Offer};
+use super::{Deliver, Offer, small_enough};
+use crate::failure::Failure;
 use crate::limits;
 use crate::settings::Settings;
 
-/// A RAR archive copied to `%TEMP%`. Deleted on drop.
+/// A RAR archive copied to a temporary file. Deleted on drop.
 pub struct Spool(PathBuf);
 
 impl Drop for Spool {
@@ -32,11 +37,13 @@ impl Spool {
         static CLEANUP: Once = Once::new();
         CLEANUP.call_once(|| {
             let max_age = Duration::from_secs(limits::TEMP_FILE_MAX_AGE_SECS);
-            sweep_temp_files(&std::env::temp_dir(), Some(max_age));
+            for dir in temp_dirs() {
+                sweep_temp_files(&dir, Some(max_age));
+            }
         });
 
-        let spool = Self(make_temp_path("rar"));
-        let mut f = std::fs::File::create(&spool.0)?;
+        let (path, mut f) = create_in_first(&temp_dirs())?;
+        let spool = Self(path);
         std::io::copy(&mut reader, &mut f)?;
         f.flush()?;
         Ok(spool)
@@ -66,28 +73,29 @@ pub(super) fn list_images(
     spool: &Spool,
     settings: &Settings,
 ) -> Result<Vec<(usize, String)>, Box<dyn Error>> {
-    let mut candidates: Vec<(usize, String)> = Vec::new();
+    let mut candidates: Vec<(usize, String, u64)> = Vec::new();
     for (index, entry) in Archive::new(&spool.0).open_for_listing()?.enumerate() {
         if index >= limits::MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
+            return Err(Failure::TooLarge.because(format!(
                 "archive has too many entries (> {} limit)",
                 limits::MAX_ARCHIVE_ENTRIES
-            )
-            .into());
+            )));
         }
-        let Ok(e) = entry else { continue };
+        let e = match entry {
+            Ok(e) => e,
+            // The listing ends here. Keep what came before.
+            Err(e) if candidates.is_empty() => return Err(e.into()),
+            Err(_) => break,
+        };
         if e.is_directory() {
-            continue;
-        }
-        if e.unpacked_size > limits::MAX_ENTRY_SIZE {
             continue;
         }
         let name = e.filename.to_string_lossy().into_owned();
         if settings.accepts_image_ext(&name) {
-            candidates.push((index, name));
+            candidates.push((index, name, e.unpacked_size));
         }
     }
-    Ok(candidates)
+    small_enough(candidates)
 }
 
 /// Extract the entry at position `target` of the listing. Matching on
@@ -122,7 +130,9 @@ pub(super) fn read_entries(
                 // Checked again because unrar buffers whatever size the
                 // header declares.
                 if header.entry().unpacked_size > limits::MAX_ENTRY_SIZE {
-                    if deliver(index, Err("RAR entry too large".into())).is_break() {
+                    if deliver(index, Err(Failure::TooLarge.because("RAR entry too large")))
+                        .is_break()
+                    {
                         return Ok(());
                     }
                 } else {
@@ -147,7 +157,39 @@ pub(super) fn read_entries(
     Ok(())
 }
 
-/// Build a unique-ish temp file path for spooling an archive.
+/// Where a spooled archive can go, best first.
+///
+/// Explorer runs the preview handler at low integrity, where `%TEMP%` is
+/// read-only. `LocalLow` is the folder Windows sets aside for that.
+fn temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![std::env::temp_dir()];
+    dirs.extend(local_low());
+    dirs
+}
+
+fn local_low() -> Option<PathBuf> {
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_LocalAppDataLow, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = path.to_string();
+        CoTaskMemFree(Some(path.0 as *const c_void));
+        dir.ok().map(PathBuf::from)
+    }
+}
+
+/// Create a new file in the first of `dirs` that allows it.
+fn create_in_first(dirs: &[PathBuf]) -> std::io::Result<(PathBuf, File)> {
+    let mut result = Err(std::io::ErrorKind::NotFound.into());
+    for dir in dirs {
+        let path = make_temp_path(dir, "rar");
+        result = File::create(&path).map(|file| (path, file));
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+/// Build a unique-ish temp file path in `dir` for spooling an archive.
 /// We don't need cryptographic uniqueness, just collision avoidance
 /// between concurrent Explorer threads.
 ///
@@ -160,7 +202,7 @@ pub(super) fn read_entries(
 /// out from under the other. The atomic counter is that tiebreaker: it
 /// hands every call within the process a distinct value, so two
 /// in-flight extractions can never collide.
-fn make_temp_path(ext: &str) -> PathBuf {
+fn make_temp_path(dir: &Path, ext: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let pid = std::process::id();
@@ -170,21 +212,22 @@ fn make_temp_path(ext: &str) -> PathBuf {
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let name = format!("arcthumb_{pid}_{nanos}_{seq}.{ext}");
-    Path::new(&std::env::temp_dir()).join(name)
+    dir.join(name)
 }
 
-/// Delete every spooled archive in this user's `%TEMP%`, whatever its
-/// age. For the uninstaller: after it runs there is no next thumbnail
-/// request to sweep up orphans. Best effort.
+/// Delete every spooled archive of this user, whatever its age. For the
+/// uninstaller: after it runs there is no next thumbnail request to sweep
+/// up orphans. Best effort.
 pub fn remove_temp_files() {
-    sweep_temp_files(&std::env::temp_dir(), None);
+    for dir in temp_dirs() {
+        sweep_temp_files(&dir, None);
+    }
 }
 
 /// Delete the `arcthumb_*` temp files in `temp_dir` that are older than
 /// `max_age`, or all of them when it is `None`.
 ///
-/// Normally the `TempGuard` RAII in `rar_offer_images` cleans up
-/// after itself. But if Explorer is killed (task manager, crash)
+/// Normally [`Spool`] deletes its file when it is dropped. But if Explorer is killed (task manager, crash)
 /// mid-extraction, the temp file leaks. This function sweeps those
 /// up on a process's first RAR thumbnail request and on uninstall —
 /// best-effort, all errors are silently ignored.
@@ -222,6 +265,7 @@ pub(super) mod tests {
     use super::super::{read_first_image, tests::make_tiny_png};
     use crate::settings::Settings;
     use std::io::Cursor;
+    use std::path::Path;
     use std::time::{Duration, SystemTime};
 
     #[test]
@@ -364,9 +408,8 @@ pub(super) mod tests {
     // ---------------------------------------------------------------
     // end-to-end: image-extension mask gating
     //
-    // RAR test fixture only supports single-entry archives, so the
-    // "exclude one of two" variant is covered by zip/tar/7z. Here we
-    // verify the simpler invariants: zero-mask rejects a real image,
+    // The "exclude one of two" variant is covered by zip/tar/7z. Here
+    // we verify the simpler invariants: zero-mask rejects a real image,
     // and every solo-enabled mask accepts its own extension through
     // the real RAR-listing path.
     // ---------------------------------------------------------------
@@ -441,6 +484,17 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn spooling_falls_back_to_the_next_folder() {
+        let temp = std::env::temp_dir();
+        let missing = temp.join("arcthumb-no-such-folder");
+        let (path, file) = super::create_in_first(&[missing.clone(), temp.clone()]).unwrap();
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(path.parent(), Some(temp.as_path()));
+        assert!(super::create_in_first(&[missing]).is_err());
+    }
+
+    #[test]
     fn make_temp_path_is_unique_across_concurrent_calls() {
         use std::collections::HashSet;
         use std::sync::{Arc, Mutex};
@@ -459,7 +513,7 @@ pub(super) mod tests {
             let paths = Arc::clone(&paths);
             handles.push(thread::spawn(move || {
                 for _ in 0..1000 {
-                    let p = super::make_temp_path("rar");
+                    let p = super::make_temp_path(Path::new("dir"), "rar");
                     paths.lock().unwrap().insert(p);
                 }
             }));
@@ -474,8 +528,7 @@ pub(super) mod tests {
     fn rar_mask_disabling_target_extension_rejects_entry() {
         // Complement to the solo-enabled test: for every supported
         // extension, disable ONLY its bit and confirm the RAR entry
-        // is rejected. Covers the "exclude by mask" direction that
-        // the single-file fixture couldn't express above.
+        // is rejected.
         use crate::settings::{SUPPORTED_IMAGE_EXTS, Settings, default_enabled_image_exts_mask};
 
         let png = make_tiny_png();

@@ -2,7 +2,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: ArcThumb VERSION\n"
-"POT-Creation-Date: 2026-12-24 02:27+0000\n"
+"POT-Creation-Date: 2026-12-25 07:42+0000\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -10,18 +10,18 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Plural-Forms: \n"
+"Plural-Forms: nplurals=1; plural=0;\n"
 
 #. Title of every MessageBox this tool shows.
-#: ui/main.slint:60
+#: ui/main.slint:72
 msgid "ArcThumb"
 msgstr ""
 
-#: ui/main.slint:61
+#: ui/main.slint:73
 msgid "Automatic (follow Windows)"
 msgstr ""
 
-#: ui/main.slint:63
+#: ui/main.slint:75
 msgid ""
 "This will close all Explorer windows, delete the Windows thumbnail and icon "
 "caches, and restart Explorer.\n\nUse this if archive thumbnails are still "
@@ -29,238 +29,448 @@ msgid ""
 "the identification overlay.\n\nContinue?"
 msgstr ""
 
-#: ui/main.slint:64
+#: ui/main.slint:76
 msgid ""
 "Thumbnail cache cleared and Explorer restarted.\n\nNew thumbnails will be "
 "generated as you browse."
 msgstr ""
 
-#: ui/main.slint:65
+#: ui/main.slint:77
 msgid ""
 "Some cache files were locked and could not be deleted. Try closing other "
 "applications and run this again."
 msgstr ""
 
-#: ui/main.slint:67
+#: ui/main.slint:79
 msgid "Failed to save settings to the registry."
 msgstr ""
 
-#: ui/main.slint:68
+#: ui/main.slint:80
 msgid "Failed to update shell extension registration."
 msgstr ""
 
-#: ui/main.slint:69
+#: ui/main.slint:81
 msgid ""
-"ArcThumb is installed for all users, so changing the enabled extensions or "
-"the preview pane needs administrator rights.\n\nThose two settings were not "
-"changed."
+"ArcThumb is installed for all users, so changing the enabled extensions, the "
+"folder images or the preview pane needs administrator rights.\n\nThose "
+"settings were not changed."
 msgstr ""
 
 #. Manual "check for updates", triggered from the Help menu.
-#: ui/main.slint:72 ui/main.slint:195
+#: ui/main.slint:84 ui/main.slint:338
 msgid "Check for updates"
 msgstr ""
 
-#: ui/main.slint:73
+#: ui/main.slint:85
 msgid ""
 "Could not check for updates. Check your internet connection and try again."
 msgstr ""
 
-#: ui/main.slint:75
+#: ui/main.slint:87
 msgid "You're on the latest version (v{})."
 msgstr ""
 
-#. Translators: the support page in your language, or leave as is.
-#: ui/main.slint:86
-msgid "https://citrussoda.com/en/arcthumb/sponsor"
+#. ---- Diagnosis tab ------------------------------------------
+#: ui/main.slint:91
+msgid "ArcThumb program"
+msgstr ""
+
+#: ui/main.slint:92
+msgid "Registered correctly."
+msgstr ""
+
+#: ui/main.slint:93
+msgid "Not registered with Windows."
+msgstr ""
+
+#: ui/main.slint:95
+msgid "The registered file is missing: {}"
+msgstr ""
+
+#: ui/main.slint:97
+msgid "Register again"
+msgstr ""
+
+#: ui/main.slint:99
+msgid "Thumbnails"
+msgstr ""
+
+#: ui/main.slint:101
+msgid "ArcThumb is used for every enabled file type ({})."
+msgstr ""
+
+#: ui/main.slint:103
+msgid "No file type is enabled. Choose some in the Files tab."
+msgstr ""
+
+#: ui/main.slint:106
+msgid "{0}: in use by \"{1}\"."
+msgstr ""
+
+#: ui/main.slint:110
+msgid "{0}: Windows prefers \"{1}\". Turn this feature off in that program."
+msgstr ""
+
+#: ui/main.slint:112
+msgid "another program"
+msgstr ""
+
+#: ui/main.slint:113
+msgid "Switch to ArcThumb"
+msgstr ""
+
+#: ui/main.slint:115
+msgid "Preview"
+msgstr ""
+
+#: ui/main.slint:116
+msgid "Turned off in the Display tab."
+msgstr ""
+
+#: ui/main.slint:117
+msgid "Not fully registered with Windows."
+msgstr ""
+
+#: ui/main.slint:119
+msgid "Windows settings"
+msgstr ""
+
+#: ui/main.slint:120
+msgid "Windows is set to show thumbnails."
+msgstr ""
+
+#: ui/main.slint:121
+msgid "Windows is set to always show icons, never thumbnails."
+msgstr ""
+
+#: ui/main.slint:122
+msgid "A policy on this PC turns thumbnails off. Ask its administrator."
+msgstr ""
+
+#: ui/main.slint:123
+msgid "Show thumbnails"
 msgstr ""
 
 #: ui/main.slint:126
+msgid "ArcThumb is used for {} files."
+msgstr ""
+
+#: ui/main.slint:129
+msgid "ArcThumb does not support this file type ({})."
+msgstr ""
+
+#: ui/main.slint:132
+msgid "{} is turned off in the Files tab."
+msgstr ""
+
+#: ui/main.slint:134
+msgid "Turn on"
+msgstr ""
+
+#: ui/main.slint:135
+msgid ""
+"Windows blocks the preview because this file came from the internet. Unblock "
+"it only if you trust the source."
+msgstr ""
+
+#: ui/main.slint:136
+msgid "Unblock"
+msgstr ""
+
+#. File type names in the "Choose a file" dialog.
+#: ui/main.slint:139
+msgid "Supported files"
+msgstr ""
+
+#: ui/main.slint:140
+msgid "All files"
+msgstr ""
+
+#: ui/main.slint:142
+msgid "Could not unblock the file."
+msgstr ""
+
+#: ui/main.slint:143
+msgid "Could not change the Windows setting."
+msgstr ""
+
+#: ui/main.slint:144
+msgid "Could not copy to the clipboard."
+msgstr ""
+
+#. Translators: the support page in your language, or leave as is.
+#: ui/main.slint:154
+msgid "https://citrussoda.com/en/arcthumb/sponsor"
+msgstr ""
+
+#: ui/main.slint:248
 msgid "ArcThumb Configuration"
 msgstr ""
 
-#: ui/main.slint:186
+#: ui/main.slint:329
 msgid "File"
 msgstr ""
 
-#: ui/main.slint:188
+#: ui/main.slint:331
 msgid "Exit"
 msgstr ""
 
-#: ui/main.slint:193
+#: ui/main.slint:336
 msgid "Help"
 msgstr ""
 
-#: ui/main.slint:199
+#: ui/main.slint:342
 msgid "Support ArcThumb"
 msgstr ""
 
-#: ui/main.slint:203 ui/main.slint:431
+#: ui/main.slint:346 ui/main.slint:739
 msgid "About ArcThumb"
 msgstr ""
 
-#: ui/main.slint:232
+#: ui/main.slint:375
 msgid "Files"
 msgstr ""
 
-#: ui/main.slint:236
+#: ui/main.slint:379
 msgid "Enabled extensions"
 msgstr ""
 
-#: ui/main.slint:259
+#: ui/main.slint:430
+msgid "Tick a type and choose Apply to switch it to ArcThumb."
+msgstr ""
+
+#: ui/main.slint:438
 msgid "Image formats used for thumbnails (inside archives)"
 msgstr ""
 
-#: ui/main.slint:278
+#: ui/main.slint:457
 msgid "Thumbnail"
 msgstr ""
 
-#: ui/main.slint:282
+#: ui/main.slint:461
 msgid "Sort order"
 msgstr ""
 
-#: ui/main.slint:286
+#: ui/main.slint:465
 msgid "Natural (page2 < page10)"
 msgstr ""
 
-#: ui/main.slint:287
+#: ui/main.slint:466
 msgid "Alphabetical"
 msgstr ""
 
-#: ui/main.slint:299
+#: ui/main.slint:478
 msgid "Cover image (cover / folder / thumb / thumbnail / front)"
 msgstr ""
 
-#: ui/main.slint:303
+#: ui/main.slint:482
 msgid "Use cover if present, else first page"
 msgstr ""
 
-#: ui/main.slint:304
+#: ui/main.slint:483
 msgid "Cover only (no thumbnail otherwise)"
 msgstr ""
 
-#: ui/main.slint:305
+#: ui/main.slint:484
 msgid "Always use first page"
 msgstr ""
 
-#: ui/main.slint:313 ui/main.slint:359
+#: ui/main.slint:494
+msgid "Folders"
+msgstr ""
+
+#: ui/main.slint:497
+msgid "Show an image from the archives inside on folders"
+msgstr ""
+
+#: ui/main.slint:502 ui/main.slint:548
 msgid ""
 "To apply a change here to thumbnails that already exist, use Regenerate "
 "thumbnails."
 msgstr ""
 
-#: ui/main.slint:318
+#: ui/main.slint:507
 msgid "Display"
 msgstr ""
 
-#: ui/main.slint:322
+#: ui/main.slint:511
 msgid "Identification overlay"
 msgstr ""
 
-#: ui/main.slint:327
+#: ui/main.slint:516
 msgid "Mark archives with a coloured border"
 msgstr ""
 
-#: ui/main.slint:332
+#: ui/main.slint:521
 msgid "Mark archives with a format label (CBZ, EPUB, ...)"
 msgstr ""
 
-#: ui/main.slint:337
+#: ui/main.slint:526
 msgid "Show the overlay on these file types:"
 msgstr ""
 
-#: ui/main.slint:363
+#: ui/main.slint:552
 msgid "Preview pane"
 msgstr ""
 
-#: ui/main.slint:368
+#: ui/main.slint:557
 msgid "Enable preview pane (Alt+P)"
 msgstr ""
 
-#: ui/main.slint:375
+#: ui/main.slint:564
 msgid "Cover and a small list of images"
 msgstr ""
 
-#: ui/main.slint:376
+#: ui/main.slint:565
 msgid "List of images"
 msgstr ""
 
-#: ui/main.slint:377
+#: ui/main.slint:566
 msgid "Cover only"
 msgstr ""
 
-#: ui/main.slint:388
+#: ui/main.slint:577
 msgid "Language"
 msgstr ""
 
-#: ui/main.slint:398
+#: ui/main.slint:587
 msgid "A language change shows up the next time you open this window."
 msgstr ""
 
-#: ui/main.slint:409
+#: ui/main.slint:594
+msgid "Diagnosis"
+msgstr ""
+
+#: ui/main.slint:607
+msgid "No problems found"
+msgstr ""
+
+#: ui/main.slint:607
+msgid "Problems found: {}"
+msgstr ""
+
+#: ui/main.slint:610
+msgid "Copied"
+msgstr ""
+
+#: ui/main.slint:610
+msgid "Copy result"
+msgstr ""
+
+#: ui/main.slint:614
+msgid "Check again"
+msgstr ""
+
+#: ui/main.slint:624
+msgid ""
+"If thumbnails are still missing, Windows may be remembering an old result. "
+"Try Regenerate thumbnails at the bottom left."
+msgstr ""
+
+#: ui/main.slint:628
+msgid "Only some files don't show up?"
+msgstr ""
+
+#: ui/main.slint:635
+msgid "Choose one of them to find out why."
+msgstr ""
+
+#: ui/main.slint:640
+msgid "Choose a file..."
+msgstr ""
+
+#: ui/main.slint:662
+msgid "Another file..."
+msgstr ""
+
+#: ui/main.slint:666
+msgid "Back"
+msgstr ""
+
+#: ui/main.slint:694
+msgid "Thumbnail made by ArcThumb"
+msgstr ""
+
+#: ui/main.slint:698
+msgid "Working..."
+msgstr ""
+
+#: ui/main.slint:699
+msgid ""
+"This file is fine. If Explorer does not show the thumbnail, try Regenerate "
+"thumbnails at the bottom left."
+msgstr ""
+
+#: ui/main.slint:700
+msgid ""
+"ArcThumb could not make a thumbnail. The file may be password-protected or "
+"damaged, or hold no image that your settings allow."
+msgstr ""
+
+#: ui/main.slint:717
 msgid "Regenerate thumbnails"
 msgstr ""
 
-#: ui/main.slint:414
+#: ui/main.slint:722
 msgid "OK"
 msgstr ""
 
-#: ui/main.slint:419
+#: ui/main.slint:727
 msgid "Cancel"
 msgstr ""
 
-#: ui/main.slint:423
+#: ui/main.slint:731
 msgid "Apply"
 msgstr ""
 
-#: ui/main.slint:453
+#: ui/main.slint:761
 msgid ""
 "ArcThumb — archive thumbnail provider for Windows Explorer.\n\nThis "
 "application uses Slint (https://slint.dev) under the Slint Royalty-Free "
 "License 2.0."
 msgstr ""
 
-#: ui/main.slint:465
+#: ui/main.slint:773
 msgid "Close"
 msgstr ""
 
-#: ui/main.slint:474
+#: ui/main.slint:782
 msgid "Update available"
 msgstr ""
 
-#: ui/main.slint:493
+#: ui/main.slint:801
 msgid "A new version of ArcThumb is available: v{}  (current: v{})"
 msgstr ""
 
-#: ui/main.slint:498
+#: ui/main.slint:806
 msgid "Skip this version"
 msgstr ""
 
-#: ui/main.slint:508
+#: ui/main.slint:816
 msgid "Open download page"
 msgstr ""
 
-#: ui/main.slint:513
+#: ui/main.slint:821
 msgid "Remind me later"
 msgstr ""
 
-#: ui/main.slint:521
+#: ui/main.slint:829
 msgid "Thank you for updating!"
 msgstr ""
 
-#: ui/main.slint:539
+#: ui/main.slint:847
 msgid ""
 "ArcThumb has been updated to v{}.\nWould you like to support development?"
 msgstr ""
 
-#: ui/main.slint:544
+#: ui/main.slint:852
 msgid "Don't show this again"
 msgstr ""
 
-#: ui/main.slint:554
+#: ui/main.slint:862
 msgid "Open support page"
 msgstr ""
 
-#: ui/main.slint:559
+#: ui/main.slint:867
 msgid "Maybe next time"
 msgstr ""

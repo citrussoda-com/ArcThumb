@@ -368,6 +368,9 @@ fn paint_content(hwnd: HWND, hdc: HDC, client: Rect, this: &ArcThumbPreviewHandl
         if !gallery.is_image_open() {
             return;
         }
+    } else if let Some(failure) = this.failure.get() {
+        gallery::paint_failure(hwnd, hdc, client, this.colors.get(), failure);
+        return;
     }
     paint_image(hwnd, hdc, this);
 }

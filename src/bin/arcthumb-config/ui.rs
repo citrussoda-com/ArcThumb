@@ -8,7 +8,8 @@
 //! `dialogs` module and background update polling to
 //! `update_check`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,11 +21,16 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
 use crate::apply::{self, ApplyAction, RealRegistryOps};
 use crate::cache;
 use crate::cli;
+use crate::clipboard;
+use crate::diagnosis::Report;
+use crate::diagnosis_view::{self, Fix, Row};
 use crate::dialogs;
 use crate::elevate::{self, Elevated};
 use crate::extension_model::ExtensionModel;
+use crate::file_check;
 use crate::locale::{self, LanguageChoice};
 use crate::message_box;
+use crate::shell_settings;
 use crate::state::{self, EXT_COUNT, UiModel};
 use crate::update;
 use crate::update_check;
@@ -66,6 +72,8 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
     // a ComboBox whose model was just localized.
     window.set_language_index(locale::language_override().to_index());
     let state = Rc::new(RefCell::new(initial_model));
+    let diagnosis = Diagnosis::attach(&window, &state, &lists);
+    diagnosis.refresh();
 
     // OK
     {
@@ -89,6 +97,7 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
         window.on_apply_clicked(move || {
             if let Some(w) = weak.upgrade() {
                 let _ = apply_changes(&w, &state, &lists);
+                diagnosis.refresh();
             }
         });
     }
@@ -256,6 +265,7 @@ fn push_model(window: &MainWindow, model: &UiModel) {
     });
     window.set_cover_mode(state::cover_mode_to_index(model.settings.cover_mode));
     window.set_enable_preview(model.preview_enabled);
+    window.set_enable_folders(model.folders_enabled);
     window.set_preview_layout(state::preview_layout_to_index(
         model.settings.preview_layout,
     ));
@@ -266,7 +276,7 @@ fn push_model(window: &MainWindow, model: &UiModel) {
 fn collect_from_ui(
     window: &MainWindow,
     lists: &ExtensionLists,
-) -> (Settings, [bool; EXT_COUNT], bool) {
+) -> (Settings, [bool; EXT_COUNT], bool, bool) {
     let ext_enabled = lists.archive.enabled_array::<EXT_COUNT>();
     let sort_order = if window.get_sort_index() == 0 {
         SortOrder::Natural
@@ -283,7 +293,12 @@ fn collect_from_ui(
         overlay_exts_mask: state::overlay_ext_vec_to_mask(&lists.overlay.enabled_vec()),
         preview_layout: state::preview_layout_from_index(window.get_preview_layout()),
     };
-    (settings, ext_enabled, window.get_enable_preview())
+    (
+        settings,
+        ext_enabled,
+        window.get_enable_preview(),
+        window.get_enable_folders(),
+    )
 }
 
 // =============================================================================
@@ -296,60 +311,31 @@ fn apply_changes(
     lists: &ExtensionLists,
 ) -> bool {
     let texts = window.global::<Texts>();
-    let (new_settings, new_ext_enabled, new_preview_enabled) = collect_from_ui(window, lists);
+    let (new_settings, new_ext_enabled, new_preview_enabled, new_folders_enabled) =
+        collect_from_ui(window, lists);
 
     let plan = apply::compute_apply_plan(
         &state.borrow(),
         new_settings,
         new_ext_enabled,
         new_preview_enabled,
+        new_folders_enabled,
     );
     // Mutate whichever hive the loaded model came from, so an Apply
     // on a per-machine install doesn't silently bifurcate into HKCU.
     let scope = state.borrow().scope;
-    let ops = RealRegistryOps::new(scope);
     let (shell, local): (Vec<ApplyAction>, Vec<ApplyAction>) =
         plan.into_iter().partition(ApplyAction::touches_shell);
-    // HKLM is read-only for this process unless it was started
-    // elevated. Settings live in HKCU and are saved here either way;
-    // the registration changes go to an elevated copy of the exe.
-    let needs_elevation =
-        scope == Scope::PerMachine && !shell.is_empty() && !elevation::is_elevated();
-    let mut elevated_ok = true;
-    let outcome = if needs_elevation {
-        let outcome = apply::apply_plan(&local, &ops);
-        if outcome.is_ok() {
-            elevated_ok = apply_shell_elevated(scope, &shell, &texts);
-        }
-        outcome
-    } else {
-        let mut plan = local;
-        plan.extend(shell);
-        apply::apply_plan(&plan, &ops)
-    };
-
+    // Settings live in HKCU and need no elevation. If saving them
+    // fails, leave the registration alone.
+    let outcome = apply::apply_plan(&local, &RealRegistryOps::new(scope));
     if let Some(detail) = &outcome.settings_save_error {
         message_box::error(
             &texts.get_app_title(),
             &format!("{}\n\n{detail}", texts.get_error_save()),
         );
     }
-    if !outcome.failed_extensions.is_empty() {
-        message_box::error(
-            &texts.get_app_title(),
-            &format!(
-                "{}\n\nfailed: {}",
-                texts.get_error_register(),
-                outcome.failed_extensions.join(", ")
-            ),
-        );
-    }
-    if let Some(detail) = &outcome.preview_error {
-        message_box::error(
-            &texts.get_app_title(),
-            &format!("{}\n\n{detail}", texts.get_error_register()),
-        );
-    }
+    let shell_ok = outcome.is_ok() && apply_shell(scope, &shell, &texts);
 
     // The UI language is a preference of this tool, not part of the
     // thumbnail settings or the shell registration, so it stays out of
@@ -371,7 +357,38 @@ fn apply_changes(
     lists.refresh_from(&reloaded);
     *state.borrow_mut() = reloaded;
 
-    outcome.is_ok() && elevated_ok && language_ok
+    shell_ok && language_ok
+}
+
+/// Change the shell registration and tell the user if that fails.
+/// Returns `true` when every action was applied.
+fn apply_shell(scope: Scope, shell: &[ApplyAction], texts: &Texts<'_>) -> bool {
+    if shell.is_empty() {
+        return true;
+    }
+    // HKLM is read-only for this process unless it was started
+    // elevated, so an elevated copy of the exe makes the change.
+    if scope == Scope::PerMachine && !elevation::is_elevated() {
+        return apply_shell_elevated(scope, shell, texts);
+    }
+    let outcome = apply::apply_plan(shell, &RealRegistryOps::new(scope));
+    let failed = (!outcome.failed_extensions.is_empty())
+        .then(|| format!("failed: {}", outcome.failed_extensions.join(", ")));
+    for detail in [
+        &outcome.provider_error,
+        &failed,
+        &outcome.preview_error,
+        &outcome.folders_error,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        message_box::error(
+            &texts.get_app_title(),
+            &format!("{}\n\n{detail}", texts.get_error_register()),
+        );
+    }
+    outcome.is_ok()
 }
 
 /// Hand the registration changes to an elevated copy of this exe and
@@ -428,6 +445,223 @@ fn handle_regenerate(window: &MainWindow) {
     }
 }
 
+// =============================================================================
+// Diagnosis tab
+// =============================================================================
+
+/// The file picked in the diagnosis tab.
+struct CheckedFile {
+    path: PathBuf,
+    fixes: Vec<Option<Fix>>,
+}
+
+/// State behind the diagnosis tab. The window holds only what it shows;
+/// what each button does stays here.
+struct Diagnosis {
+    window: slint::Weak<MainWindow>,
+    model: Rc<RefCell<UiModel>>,
+    lists: ExtensionLists,
+    report: RefCell<Option<Report>>,
+    fixes: RefCell<Vec<Option<Fix>>>,
+    file: RefCell<Option<CheckedFile>>,
+}
+
+thread_local! {
+    /// Counts the files picked, so that a thumbnail that took long does
+    /// not show up under a file picked later.
+    static FILE_CHECK: Cell<u32> = const { Cell::new(0) };
+}
+
+impl Diagnosis {
+    fn attach(
+        window: &MainWindow,
+        model: &Rc<RefCell<UiModel>>,
+        lists: &ExtensionLists,
+    ) -> Rc<Self> {
+        let this = Rc::new(Self {
+            window: window.as_weak(),
+            model: Rc::clone(model),
+            lists: lists.clone(),
+            report: RefCell::default(),
+            fixes: RefCell::default(),
+            file: RefCell::default(),
+        });
+        let d = Rc::clone(&this);
+        window.on_diagnose_clicked(move || d.refresh());
+        let d = Rc::clone(&this);
+        window.on_copy_diagnosis_clicked(move || d.copy());
+        let d = Rc::clone(&this);
+        window.on_pick_file_clicked(move || d.pick_file());
+        let d = Rc::clone(&this);
+        window.on_diagnosis_fix_clicked(move |i| {
+            let fix = d.fixes.borrow().get(i as usize).cloned().flatten();
+            d.run(fix);
+        });
+        let d = Rc::clone(&this);
+        window.on_checked_file_fix_clicked(move |i| {
+            let fix = d
+                .file
+                .borrow()
+                .as_ref()
+                .and_then(|file| file.fixes.get(i as usize).cloned().flatten());
+            d.run(fix);
+        });
+        this
+    }
+
+    /// Look at the machine again and show the result.
+    fn refresh(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let report = Report::collect(self.model.borrow().scope);
+        *self.fixes.borrow_mut() = show_report(&window, &self.lists, &report);
+        if let Some(file) = self.file.borrow_mut().as_mut() {
+            file.fixes = show_file_rows(&window, &report, &file.path);
+        }
+        *self.report.borrow_mut() = Some(report);
+    }
+
+    fn copy(&self) {
+        let (Some(window), Some(report)) = (self.window.upgrade(), &*self.report.borrow()) else {
+            return;
+        };
+        match clipboard::set_text(&report.to_text()) {
+            Ok(()) => window.set_diagnosis_copied(true),
+            Err(e) => {
+                let texts = window.global::<Texts>();
+                message_box::error(
+                    &texts.get_app_title(),
+                    &format!("{}\n\n{e}", texts.get_error_copy()),
+                );
+            }
+        }
+    }
+
+    fn pick_file(&self) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let texts = window.global::<Texts>();
+        let Some(path) = file_check::pick_file(
+            &texts.get_diag_filter_supported(),
+            &texts.get_diag_filter_all(),
+        ) else {
+            return;
+        };
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        window.set_checked_file(name.to_string_lossy()[..].into());
+        window.set_checked_file_state(0);
+        *self.file.borrow_mut() = Some(CheckedFile {
+            path: path.clone(),
+            fixes: Vec::new(),
+        });
+        self.refresh();
+
+        // A big archive takes a while, so keep the window responsive.
+        let check = FILE_CHECK.get() + 1;
+        FILE_CHECK.set(check);
+        let weak = self.window.clone();
+        std::thread::spawn(move || {
+            let thumbnail = file_check::make_thumbnail(&path);
+            let _ = weak.upgrade_in_event_loop(move |window| {
+                if FILE_CHECK.get() != check {
+                    return;
+                }
+                if let Some(pixels) = &thumbnail {
+                    window.set_checked_file_thumbnail(slint::Image::from_rgba8(pixels.clone()));
+                }
+                window.set_checked_file_state(if thumbnail.is_some() { 1 } else { 2 });
+            });
+        });
+    }
+
+    fn run(&self, fix: Option<Fix>) {
+        let (Some(window), Some(fix)) = (self.window.upgrade(), fix) else {
+            return;
+        };
+        let texts = window.global::<Texts>();
+        match fix {
+            Fix::Shell(actions) => {
+                let scope = self.model.borrow().scope;
+                apply_shell(scope, &actions, &texts);
+                self.reload_registration(&window);
+            }
+            Fix::ShowThumbnails => {
+                if !shell_settings::set_icons_only(false) {
+                    message_box::error(&texts.get_app_title(), &texts.get_error_windows_setting());
+                }
+            }
+            Fix::Unblock(path) => {
+                if let Err(e) = file_check::unblock(&path) {
+                    message_box::error(
+                        &texts.get_app_title(),
+                        &format!("{}\n\n{e}", texts.get_error_unblock()),
+                    );
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// Take over what a repair changed. Everything else in the window
+    /// stays, because the user may have edits that are not applied yet.
+    fn reload_registration(&self, window: &MainWindow) {
+        let fresh = UiModel::load();
+        merge_registration(window, &self.lists, &self.model.borrow(), &fresh);
+        let mut model = self.model.borrow_mut();
+        model.ext_enabled = fresh.ext_enabled;
+        model.preview_enabled = fresh.preview_enabled;
+        model.folders_enabled = fresh.folders_enabled;
+    }
+}
+
+fn merge_registration(window: &MainWindow, lists: &ExtensionLists, old: &UiModel, fresh: &UiModel) {
+    for (i, (&was, &is)) in old.ext_enabled.iter().zip(&fresh.ext_enabled).enumerate() {
+        if was != is {
+            lists.archive.set_enabled(i, is);
+        }
+    }
+    if old.preview_enabled != fresh.preview_enabled {
+        window.set_enable_preview(fresh.preview_enabled);
+    }
+    if old.folders_enabled != fresh.folders_enabled {
+        window.set_enable_folders(fresh.folders_enabled);
+    }
+}
+
+fn show_report(window: &MainWindow, lists: &ExtensionLists, report: &Report) -> Vec<Option<Fix>> {
+    let texts = window.global::<Texts>();
+    let rows = diagnosis_view::overview(report, &texts);
+    let problems = rows.iter().filter(|r| r.view.problem).count();
+    window.set_diagnosis_problems(problems as i32);
+    window.set_diagnosis_copied(false);
+    let (views, fixes) = split_rows(rows);
+    window.set_diagnosis_rows(views);
+
+    let (text, exts) = diagnosis_view::types_in_use(report, &texts);
+    window.set_types_in_use(text);
+    lists.archive.mark_in_use(&exts);
+    fixes
+}
+
+fn show_file_rows(window: &MainWindow, report: &Report, path: &Path) -> Vec<Option<Fix>> {
+    let rows = diagnosis_view::for_file(
+        report,
+        path,
+        file_check::is_blocked(path),
+        &window.global::<Texts>(),
+    );
+    let (views, fixes) = split_rows(rows);
+    window.set_checked_file_rows(views);
+    fixes
+}
+
+fn split_rows(rows: Vec<Row>) -> (ModelRc<DiagnosisRow>, Vec<Option<Fix>>) {
+    let (views, fixes): (Vec<_>, Vec<_>) = rows.into_iter().map(|r| (r.view, r.fix)).unzip();
+    (ModelRc::new(VecModel::from(views)), fixes)
+}
+
 #[cfg(test)]
 mod tests {
     //! Slint glue tests.
@@ -464,6 +698,7 @@ mod tests {
             scope: arcthumb::registry::Scope::PerUser,
             ext_enabled: ext,
             preview_enabled: true,
+            folders_enabled: true,
         }
     }
 
@@ -480,11 +715,12 @@ mod tests {
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &original);
-            let (settings, ext_enabled, preview) = collect_from_ui(&window, &lists);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
 
             assert_eq!(settings, original.settings, "settings round-trip");
             assert_eq!(ext_enabled, original.ext_enabled, "ext_enabled round-trip");
             assert_eq!(preview, original.preview_enabled, "preview round-trip");
+            assert_eq!(folders, original.folders_enabled, "folders round-trip");
         }
 
         // ---- overlay toggles push then collect intact -----------
@@ -501,13 +737,14 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &model);
-            let (collected, _, _) = collect_from_ui(&window, &lists);
+            let (collected, _, _, _) = collect_from_ui(&window, &lists);
             assert!(collected.overlay_border, "border toggle round-trips");
             assert!(collected.overlay_label, "label toggle round-trips");
         }
@@ -527,18 +764,19 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             lists.bind(&window);
             push_model(&window, &model);
 
-            let (collected, ext, _) = collect_from_ui(&window, &lists);
+            let (collected, ext, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(collected, settings, "overlay list round-trips");
 
             // Unticking .azw in the overlay grid changes the overlay
             // mask only; the registration list is a separate model.
             lists.overlay.toggle(10);
-            let (collected, ext_after, _) = collect_from_ui(&window, &lists);
+            let (collected, ext_after, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(
                 collected.overlay_exts_mask,
                 all & !(1u32 << 9) & !(1u32 << 10),
@@ -548,7 +786,7 @@ mod tests {
 
             // A reload from the registry snaps the grid back.
             lists.refresh_from(&model);
-            let (collected, _, _) = collect_from_ui(&window, &lists);
+            let (collected, _, _, _) = collect_from_ui(&window, &lists);
             assert_eq!(collected.overlay_exts_mask, settings.overlay_exts_mask);
         }
 
@@ -566,18 +804,20 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
 
             push_model(&window, &model);
-            let (settings, ext_enabled, preview) = collect_from_ui(&window, &lists);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
 
             assert_eq!(settings.sort_order, SortOrder::Alphabetical);
             assert_eq!(settings.cover_mode, CoverMode::Ignore);
             assert_eq!(ext_enabled, [true; EXT_COUNT]);
             assert!(!preview);
+            assert!(!folders);
         }
 
         // ---- preview dropdown round-trips every PreviewLayout ------
@@ -600,10 +840,11 @@ mod tests {
                     scope: arcthumb::registry::Scope::PerUser,
                     ext_enabled: [true; EXT_COUNT],
                     preview_enabled: true,
+                    folders_enabled: true,
                 };
                 let lists = ExtensionLists::from_model(&model);
                 push_model(&window, &model);
-                let (collected, _, _) = collect_from_ui(&window, &lists);
+                let (collected, _, _, _) = collect_from_ui(&window, &lists);
                 assert_eq!(collected.preview_layout, layout);
             }
         }
@@ -624,12 +865,13 @@ mod tests {
                     scope: arcthumb::registry::Scope::PerUser,
                     ext_enabled: [true; EXT_COUNT],
                     preview_enabled: false,
+                    folders_enabled: false,
                 };
                 let lists = ExtensionLists::from_model(&model);
                 window.set_extensions(lists.archive.as_model());
                 window.set_image_extensions(lists.image.as_model());
                 push_model(&window, &model);
-                let (collected, _, _) = collect_from_ui(&window, &lists);
+                let (collected, _, _, _) = collect_from_ui(&window, &lists);
                 assert_eq!(collected.cover_mode, mode, "cover_mode round-trip {mode:?}");
             }
         }
@@ -660,6 +902,7 @@ mod tests {
                 scope: arcthumb::registry::Scope::PerUser,
                 ext_enabled: [true; EXT_COUNT],
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
@@ -684,6 +927,7 @@ mod tests {
                     Settings::default().enabled_image_exts_mask,
                 ),
                 preview_enabled: false,
+                folders_enabled: false,
             };
             let lists = ExtensionLists::from_model(&model);
             window.set_extensions(lists.archive.as_model());
@@ -692,7 +936,7 @@ mod tests {
             lists.archive.toggle(5); // .cb7
             lists.archive.toggle(12); // .azw3
 
-            let (_, ext, _) = collect_from_ui(&window, &lists);
+            let (_, ext, _, _) = collect_from_ui(&window, &lists);
             assert!(ext[5], ".cb7 should be on (index 5)");
             assert!(ext[12], ".azw3 should be on (index 12)");
             for (i, on) in ext.iter().enumerate() {
@@ -772,6 +1016,128 @@ mod tests {
             }
         }
 
+        // ---- diagnosis: rows, buttons and the Files tab marks ---
+        {
+            use crate::diagnosis::tests::{healthy, other};
+            use crate::diagnosis::{Owner, Registration, WindowsThumbnails};
+
+            let window = MainWindow::new().expect("create MainWindow");
+            locale::activate("en");
+            let model = baseline_model();
+            let lists = ExtensionLists::from_model(&model);
+            lists.bind(&window);
+
+            // Nothing wrong: no problem, no button, no mark.
+            let fixes = show_report(&window, &lists, &healthy());
+            assert_eq!(window.get_diagnosis_problems(), 0);
+            assert_eq!(fixes, vec![None; 4]);
+            assert_eq!(window.get_types_in_use(), "");
+
+            // Two types taken, preview handler not in Explorer's list.
+            let mut report = healthy();
+            for i in [3, 5] {
+                report.types[i].enabled = false;
+                report.types[i].thumbnail = other("Other Viewer", false);
+            }
+            report.preview_listed = false;
+            let fixes = show_report(&window, &lists, &report);
+            assert_eq!(window.get_diagnosis_problems(), 2);
+            assert_eq!(
+                fixes,
+                vec![
+                    None,
+                    Some(Fix::Shell(vec![
+                        ApplyAction::RegisterExtension(".cbr"),
+                        ApplyAction::RegisterExtension(".cb7"),
+                    ])),
+                    Some(Fix::Shell(vec![ApplyAction::EnablePreview])),
+                    None,
+                ]
+            );
+            let row = window.get_diagnosis_rows().row_data(1).unwrap();
+            assert_eq!(row.detail, ".cbr, .cb7: in use by \"Other Viewer\".");
+            assert_eq!(window.get_types_in_use(), row.detail);
+            let marked: Vec<bool> = window.get_extensions().iter().map(|e| e.in_use).collect();
+            assert!(marked[3] && marked[5]);
+            assert_eq!(marked.iter().filter(|&&m| m).count(), 2);
+
+            // A handler Windows prefers over ours: registering again
+            // would not help, so no button and no mark.
+            let mut report = healthy();
+            report.types[1].thumbnail = other("Other Viewer", true);
+            let fixes = show_report(&window, &lists, &report);
+            assert_eq!(window.get_diagnosis_problems(), 1);
+            assert_eq!(fixes, vec![None; 4]);
+            assert_eq!(window.get_types_in_use(), "");
+            assert!(window.get_extensions().iter().all(|e| !e.in_use));
+
+            // The other two rows and their repairs.
+            let mut report = healthy();
+            report.provider = Registration::Missing;
+            report.windows = WindowsThumbnails::Off;
+            let fixes = show_report(&window, &lists, &report);
+            assert_eq!(
+                fixes[0],
+                Some(Fix::Shell(vec![ApplyAction::RegisterProvider]))
+            );
+            assert_eq!(fixes[3], Some(Fix::ShowThumbnails));
+
+            // One file.
+            let texts = window.global::<Texts>();
+            let for_file = |report: &Report, name: &str, blocked: bool| {
+                diagnosis_view::for_file(report, Path::new(name), blocked, &texts)
+                    .into_iter()
+                    .map(|r| (r.view.problem, r.fix))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                for_file(&healthy(), "a.ZIP", false),
+                [(false, None), (false, None)]
+            );
+            assert_eq!(
+                for_file(&healthy(), "a.zip", true),
+                [
+                    (false, None),
+                    (true, Some(Fix::Unblock(PathBuf::from("a.zip"))))
+                ]
+            );
+            assert_eq!(for_file(&healthy(), "a.txt", true), [(true, None)]);
+            let mut off = healthy();
+            off.types[0].enabled = false;
+            off.types[0].thumbnail = Owner::Nobody;
+            off.types[0].preview = Owner::Nobody;
+            assert_eq!(
+                for_file(&off, "a.zip", false),
+                [(
+                    true,
+                    Some(Fix::Shell(vec![ApplyAction::RegisterExtension(".zip")]))
+                )]
+            );
+        }
+
+        // ---- a repair keeps edits that are not applied yet ------
+        {
+            let window = MainWindow::new().expect("create MainWindow");
+            let old = baseline_model();
+            let lists = ExtensionLists::from_model(&old);
+            lists.bind(&window);
+            push_model(&window, &old);
+            lists.archive.toggle(1); // the user ticks .cbz
+            window.set_sort_index(1);
+            window.set_enable_folders(false);
+
+            let mut fresh = old.clone();
+            fresh.ext_enabled[3] = true; // the repair bound .cbr
+            merge_registration(&window, &lists, &old, &fresh);
+
+            let (settings, ext, preview, folders) = collect_from_ui(&window, &lists);
+            assert!(ext[1] && ext[3]);
+            assert!(ext[0] && ext[2] && ext[8]);
+            assert_eq!(settings.sort_order, SortOrder::Alphabetical);
+            assert!(preview);
+            assert!(!folders);
+        }
+
         // ---- ok_callback_with_no_changes_produces_empty_plan ---
         // The OK button calls compute_apply_plan against the
         // current `state`. With an unchanged model the plan must
@@ -783,8 +1149,8 @@ mod tests {
             window.set_extensions(lists.archive.as_model());
             window.set_image_extensions(lists.image.as_model());
             push_model(&window, &model);
-            let (settings, ext_enabled, preview_enabled) = collect_from_ui(&window, &lists);
-            let plan = apply::compute_apply_plan(&model, settings, ext_enabled, preview_enabled);
+            let (settings, ext_enabled, preview, folders) = collect_from_ui(&window, &lists);
+            let plan = apply::compute_apply_plan(&model, settings, ext_enabled, preview, folders);
             assert!(
                 plan.is_empty(),
                 "round-trip with the same model should produce an empty plan, got {plan:?}"

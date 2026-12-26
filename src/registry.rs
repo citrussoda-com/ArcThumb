@@ -69,13 +69,18 @@ pub const CLSID_STR: &str = "{0F4F5659-D383-4945-A534-01E1EED1D23F}";
 /// `preview.rs`). **Never change** — baked into users' registries.
 pub const PREVIEW_CLSID_STR: &str = "{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}";
 
+/// String form of the folder thumbnail provider CLSID (defined in
+/// `folder.rs`). **Never change** — baked into users' registries.
+pub const FOLDER_CLSID_STR: &str = "{62484A13-92B3-495B-9D22-C4DF373E55B7}";
+
 /// Standard IID of `IThumbnailProvider`. Explorer looks under
-/// `.<ext>\ShellEx\<this IID>` to find the thumbnail handler.
-const IID_ITHUMBNAILPROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+/// `.<ext>\ShellEx\<this IID>` to find the thumbnail handler, and under
+/// `Directory\ShellEx\<this IID>` for folders.
+pub(crate) const IID_ITHUMBNAILPROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
 
 /// Standard IID of `IPreviewHandler`. Explorer looks under
 /// `.<ext>\ShellEx\<this IID>` to find the preview handler.
-const IID_IPREVIEWHANDLER: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
+pub(crate) const IID_IPREVIEWHANDLER: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
 
 /// AppID of the standard preview-host surrogate. Setting this on
 /// the CLSID key tells COM to load our DLL inside `prevhost.exe`
@@ -103,6 +108,13 @@ pub const PRE_TRACKING_EXTENSIONS: &[&str] = &[
 /// Value in a `.ext\ShellEx\{IID}` key holding the CLSID that was
 /// bound there before ArcThumb took the slot.
 const PREVIOUS_HANDLER_VALUE: &str = "ArcThumbPrevious";
+
+/// The file class of folders on disk, used like an extension in paths.
+const FOLDER_CLASS: &str = "Directory";
+
+/// Stands for the folder provider in the list described at
+/// [`write_known_extensions`].
+pub const FOLDER_FEATURE: &str = "folder";
 
 /// Value on the thumbnail CLSID key holding the space-separated
 /// extension list the installed build knew about.
@@ -150,17 +162,19 @@ impl Scope {
 }
 
 // =============================================================================
-// HandlerKind — captures the difference between thumbnail and preview
+// HandlerKind — captures the difference between the COM handlers
 // =============================================================================
 
-/// Describes one of the two COM handlers ArcThumb registers.
-/// All handler-specific logic is parameterized over this, eliminating
-/// the thumbnail/preview code duplication.
+/// Describes one of the COM handlers ArcThumb registers.
+/// All handler-specific logic is parameterized over this, so the code
+/// is not repeated per handler.
 struct HandlerKind {
     clsid_str: &'static str,
     iid_shellex: &'static str,
     display_name: &'static str,
     app_id: Option<&'static str>,
+    /// Run inside Explorer instead of the separate thumbnail process.
+    in_explorer: bool,
 }
 
 const THUMBNAIL: HandlerKind = HandlerKind {
@@ -168,6 +182,7 @@ const THUMBNAIL: HandlerKind = HandlerKind {
     iid_shellex: IID_ITHUMBNAILPROVIDER,
     display_name: "ArcThumb Thumbnail Provider",
     app_id: None,
+    in_explorer: false,
 };
 
 const PREVIEW: HandlerKind = HandlerKind {
@@ -175,6 +190,17 @@ const PREVIEW: HandlerKind = HandlerKind {
     iid_shellex: IID_IPREVIEWHANDLER,
     display_name: "ArcThumb Preview Handler",
     app_id: Some(PREVHOST_APPID),
+    in_explorer: false,
+};
+
+const FOLDER: HandlerKind = HandlerKind {
+    clsid_str: FOLDER_CLSID_STR,
+    iid_shellex: IID_ITHUMBNAILPROVIDER,
+    display_name: "ArcThumb Folder Thumbnail Provider",
+    app_id: None,
+    // The separate process only takes handlers that read a stream, and a
+    // folder has none.
+    in_explorer: true,
 };
 
 // =============================================================================
@@ -216,6 +242,9 @@ fn register_clsid_at(
 
     if let Some(app_id) = handler.app_id {
         clsid_key.set_value("AppID", &app_id.to_string())?;
+    }
+    if handler.in_explorer {
+        clsid_key.set_value("DisableProcessIsolation", &1u32)?;
     }
 
     let (inproc, _) = clsid_key.create_subkey("InprocServer32")?;
@@ -424,6 +453,7 @@ pub fn is_clsid_registered(scope: Scope) -> bool {
 /// knows about. The next `--install` reads it back to tell "the user
 /// switched this extension off" (known, binding absent) from "this
 /// extension is new in the build being installed" (not known yet).
+/// [`FOLDER_FEATURE`] is on the list for the same reason.
 /// Lives under the CLSID key so uninstall removes it with the rest.
 pub fn write_known_extensions(scope: Scope) -> io::Result<()> {
     write_known_extensions_at(&scope.root_key(), &THUMBNAIL.clsid_root())
@@ -438,7 +468,8 @@ pub fn read_known_extensions(scope: Scope) -> Option<Vec<String>> {
 
 fn write_known_extensions_at(root: &RegKey, clsid_root: &str) -> io::Result<()> {
     let (key, _) = root.create_subkey(clsid_root)?;
-    key.set_value(KNOWN_EXTENSIONS_VALUE, &EXTENSIONS.join(" "))
+    let known = [EXTENSIONS, &[FOLDER_FEATURE]].concat();
+    key.set_value(KNOWN_EXTENSIONS_VALUE, &known.join(" "))
 }
 
 fn read_known_extensions_at(root: &RegKey, clsid_root: &str) -> Option<Vec<String>> {
@@ -518,6 +549,57 @@ pub fn is_preview_enabled(scope: Scope) -> bool {
     )
 }
 
+/// The DLL path registered for the preview handler in this scope.
+pub fn read_registered_preview_dll_path(scope: Scope) -> Option<PathBuf> {
+    read_inproc_default(&scope.root_key(), &PREVIEW.clsid_root())
+}
+
+/// True iff this extension's preview slot in the given scope names our
+/// preview handler.
+pub fn is_preview_extension_registered(scope: Scope, ext: &str) -> bool {
+    is_extension_bound_at(
+        &scope.root_key(),
+        &PREVIEW.ext_shellex_path(ext),
+        PREVIEW_CLSID_STR,
+    )
+}
+
+// =============================================================================
+// Public API — folder thumbnail provider
+// =============================================================================
+
+/// Write the folder provider's CLSID subtree and bind it to folders.
+pub fn register_folders(scope: Scope, dll_path: &Path) -> io::Result<()> {
+    let root = scope.root_key();
+    register_clsid_at(&root, &FOLDER.clsid_root(), dll_path, &FOLDER)?;
+    register_extension_at(
+        &root,
+        &FOLDER.ext_shellex_path(FOLDER_CLASS),
+        FOLDER_CLSID_STR,
+    )
+}
+
+/// Undo [`register_folders`]. Tries both parts even if one fails.
+pub fn unregister_folders(scope: Scope) -> io::Result<()> {
+    let root = scope.root_key();
+    let unbound = unregister_extension_at(
+        &root,
+        &FOLDER.ext_shellex_path(FOLDER_CLASS),
+        FOLDER_CLSID_STR,
+    );
+    unregister_clsid_at(&root, &FOLDER.clsid_root())?;
+    unbound
+}
+
+/// True iff folders are bound to our provider in the given scope.
+pub fn is_folders_enabled(scope: Scope) -> bool {
+    is_extension_bound_at(
+        &scope.root_key(),
+        &FOLDER.ext_shellex_path(FOLDER_CLASS),
+        FOLDER_CLSID_STR,
+    )
+}
+
 /// Pick the first scope (in `Scope::ALL` order) where the thumbnail
 /// CLSID is registered. Used by the GUI to decide which hive's state
 /// to display when both could in theory be present.
@@ -537,6 +619,7 @@ pub fn register() -> io::Result<()> {
     let dll_path = Path::new(&dll_path_str);
     register_clsid(scope, dll_path)?;
     register_preview_clsid(scope, dll_path)?;
+    register_folders(scope, dll_path)?;
     for ext in EXTENSIONS {
         register_extension(scope, ext)?;
         register_preview_extension(scope, ext)?;
@@ -556,6 +639,7 @@ pub fn unregister() -> io::Result<()> {
         }
         let _ = unregister_clsid(scope);
         let _ = unregister_preview_clsid(scope);
+        let _ = unregister_folders(scope);
     }
     notify_assoc_changed();
     Ok(())
@@ -613,6 +697,30 @@ mod tests {
             PREVIEW.clsid_root(),
             "Software\\Classes\\CLSID\\{8C7C1E5F-3D4A-4E2B-9F1A-7B5D6E8F9A0C}"
         );
+    }
+
+    #[test]
+    fn folder_binding_path_format() {
+        assert_eq!(
+            FOLDER.ext_shellex_path(FOLDER_CLASS),
+            "Software\\Classes\\Directory\\ShellEx\\{E357FCCD-A995-4576-B01F-234630154E96}"
+        );
+    }
+
+    #[test]
+    fn only_the_folder_provider_runs_inside_explorer() {
+        let sandbox = unique_sandbox("isolation");
+        let _guard = SandboxGuard(sandbox.clone());
+        for handler in [&THUMBNAIL, &PREVIEW, &FOLDER] {
+            let clsid_root = clsid_root_path_under(&sandbox, handler.clsid_str);
+            register_clsid_at(&hkcu(), &clsid_root, Path::new("a.dll"), handler).unwrap();
+            let value: io::Result<u32> = hkcu()
+                .open_subkey(&clsid_root)
+                .unwrap()
+                .get_value("DisableProcessIsolation");
+            let expected = (handler.clsid_str == FOLDER_CLSID_STR).then_some(1);
+            assert_eq!(value.ok(), expected, "{}", handler.display_name);
+        }
     }
 
     #[test]
@@ -804,7 +912,7 @@ mod tests {
 
         write_known_extensions_at(&hkcu(), &clsid_root).expect("write");
         let read_back = read_known_extensions_at(&hkcu(), &clsid_root).expect("read back");
-        assert_eq!(read_back, EXTENSIONS);
+        assert_eq!(read_back, [EXTENSIONS, &[FOLDER_FEATURE]].concat());
 
         // An upgrade rewrites the CLSID key in place; the list stays.
         register_clsid_at(&hkcu(), &clsid_root, &dll_path, &THUMBNAIL).expect("re-register");
