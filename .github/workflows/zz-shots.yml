@@ -1,0 +1,19 @@
+name: Site screenshots
+on:
+  push:
+    branches: [claude/project-thread-2q2ugt]
+permissions:
+  contents: read
+jobs:
+  shots:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - run: cargo build
+      - run: powershell -File scratch/diag.ps1
