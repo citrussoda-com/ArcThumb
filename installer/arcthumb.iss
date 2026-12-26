@@ -48,7 +48,7 @@
 ; setup would have to close Explorer.
 
 #define MyAppName       "ArcThumb"
-#define MyAppVersion    "0.14.0"
+#define MyAppVersion    "1.0.0"
 #define MyAppPublisher  "citrussoda-com"
 #define MyAppURL        "https://github.com/citrussoda-com/ArcThumb"
 #define MyAppExeName    "arcthumb-config.exe"
