@@ -1,0 +1,13 @@
+name: Site screenshots
+on:
+  push:
+    branches: [claude/project-thread-2q2ugt]
+permissions:
+  contents: read
+jobs:
+  shots:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+      - run: powershell -File scratch/shots.ps1
