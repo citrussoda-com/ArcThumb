@@ -31,11 +31,13 @@ function View($name,$target,$size,$w,$h){
   [void][W]::MoveWindow($hw,40,40,$w,$h,$true);[void][W]::SetForegroundWindow($hw)
   $x.Document.CurrentViewMode=1; $x.Document.IconSize=$size; [void][W]::SetCursorPos(1800,900); Start-Sleep 7 }
 function Bye(){ @($sh.Windows())|%{$_.Quit()}; Start-Sleep 1 }
-foreach($s in 128,192){ View "f$s" $F $s 1116 560; Shot "folders-$s" $hw; Bye }
+foreach($s in ,192){ View "f$s" $F $s 916 640; Shot "folders-$s" $hw; Bye }
 $k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Modules\GlobalSettings'
 New-Item "$k\DetailsContainer" -Force|Out-Null
 Set-ItemProperty "$k\DetailsContainer" DetailsContainer ([byte[]](1,0,0,0,1,0,0,0)) -Type Binary
 Get-Process explorer|Stop-Process -Force; Start-Sleep 6; $sh=New-Object -ComObject Shell.Application
-View 'p' "/select,`"$P\Travel photos.zip`"" 96 1296 700; Shot 'pane-a' $hw
-[Windows.Forms.SendKeys]::SendWait('%p'); Start-Sleep 5; Shot 'pane-b' $hw; Bye
+View 'p' $P 96 1096 600
+[Windows.Forms.SendKeys]::SendWait('%p'); Start-Sleep 3
+$x=@($sh.Windows())|select -Last 1; $it=$x.Document.Folder.ParseName('Travel photos.zip'); $x.Document.SelectItem($it,29)
+Start-Sleep 7; Shot 'pane-a' $hw; Bye
 exit 0
