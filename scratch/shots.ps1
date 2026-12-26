@@ -17,6 +17,7 @@ $P='C:\Photos'; $F='C:\Albums'; $M='C:\Mixed'; New-Item -ItemType Directory $P,$
 $n=0
 foreach($s in 'Travel photos.zip','Cars.zip','Flowers.7z','Lights.zip','Fjord.tar','Workspace.7z'){ $n++
   $d="C:\w\$n"; New-Item -ItemType Directory $d -Force|Out-Null; & "$env:SystemRoot\System32\tar.exe" -xf "scratch\s\$s" -C $d
+  Get-ChildItem $d -File|%{ $_.LastWriteTime=Get-Date }
   $z="$P\photos_0$n.zip"; Compress-Archive "$d\*" $z
   $a=('Travel','Cars','Flowers','Lights','Fjord','Workspace')[$n-1]; New-Item -ItemType Directory "$F\$a" -Force|Out-Null; Copy-Item $z "$F\$a"
   if($n -in 2,3,5){ Copy-Item $z $M; Copy-Item (Get-ChildItem $d -File|select -First 1).FullName "$M\photos_0$n.jpg" } }
