@@ -463,18 +463,30 @@ export component MainWindow inherits Window {
                         Text {
                             wrap: word-wrap;
                             text: root.heif_missing && root.hevc_missing
-                                ? @tr("To show .heic and .heif images, Windows needs both of these extensions from Microsoft Store.")
-                                : @tr("To show .heic and .heif images, Windows needs this extension from Microsoft Store.");
+                                ? @tr("To show .heic and .heif images, Windows needs both of these extensions:")
+                                : @tr("To show .heic and .heif images, Windows needs this extension:");
                         }
-                        HorizontalLayout {
-                            alignment: start;
-                            spacing: 8px;
-                            if root.heif_missing: Button {
+                        if root.heif_missing: HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
                                 text: @tr("HEIF Image Extensions (free)");
+                            }
+                            Button {
+                                text: @tr("Open Microsoft Store");
                                 clicked => { root.heif_store_clicked(); }
                             }
-                            if root.hevc_missing: Button {
+                        }
+                        if root.hevc_missing: HorizontalLayout {
+                            spacing: 10px;
+                            Text {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
                                 text: @tr("HEVC Video Extensions (paid)");
+                            }
+                            Button {
+                                text: @tr("Open Microsoft Store");
                                 clicked => { root.hevc_store_clicked(); }
                             }
                         }
