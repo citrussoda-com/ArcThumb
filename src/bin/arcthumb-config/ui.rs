@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use arcthumb::elevation;
+use arcthumb::heic;
 use arcthumb::registry::Scope;
 use arcthumb::settings::{SUPPORTED_IMAGE_EXTS, Settings, SortOrder};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
@@ -74,6 +75,7 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
     let state = Rc::new(RefCell::new(initial_model));
     let diagnosis = Diagnosis::attach(&window, &state, &lists);
     diagnosis.refresh();
+    show_missing_for_heic(&window, heic::missing());
 
     // OK
     {
@@ -98,9 +100,14 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
             if let Some(w) = weak.upgrade() {
                 let _ = apply_changes(&w, &state, &lists);
                 diagnosis.refresh();
+                show_missing_for_heic(&w, heic::missing());
             }
         });
     }
+
+    // The note about HEIC → Microsoft Store
+    window.on_heif_store_clicked(|| update::open_url(HEIF_IMAGE_EXTENSIONS_URL));
+    window.on_hevc_store_clicked(|| update::open_url(HEVC_VIDEO_EXTENSIONS_URL));
 
     // Cancel
     {
@@ -186,6 +193,16 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
 // =============================================================================
 // Extension-list bundle
 // =============================================================================
+
+/// Free, and part of most Windows 11 installations.
+const HEIF_IMAGE_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9PMMSR1CGPWG";
+/// The paid one. The free one is only offered on some manufacturers' PCs.
+const HEVC_VIDEO_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9NMZLZ57R3T7";
+
+fn show_missing_for_heic(window: &MainWindow, missing: heic::Missing) {
+    window.set_heif_missing(missing.heif);
+    window.set_hevc_missing(missing.hevc);
+}
 
 /// The toggle lists ArcThumb exposes in the GUI: the per-archive
 /// shell registration list, the per-image-format thumbnail
@@ -1013,6 +1030,16 @@ mod tests {
                 let index = LanguageChoice::Fixed(tag).to_index() as usize;
                 assert_eq!(index, i + 1);
                 assert_eq!(names.row_data(index).unwrap(), locale::native_name(tag));
+            }
+        }
+
+        // ---- the note about HEIC --------------------------------
+        {
+            let window = MainWindow::new().expect("create MainWindow");
+            for (heif, hevc) in [(true, true), (true, false), (false, true), (false, false)] {
+                show_missing_for_heic(&window, heic::Missing { heif, hevc });
+                assert_eq!(window.get_heif_missing(), heif);
+                assert_eq!(window.get_hevc_missing(), hevc);
             }
         }
 

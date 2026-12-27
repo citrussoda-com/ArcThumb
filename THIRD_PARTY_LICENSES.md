@@ -66,6 +66,49 @@ jxl-rs is licensed under the **BSD 3-Clause License**:
 The full text as shipped by the crate is at
 https://github.com/libjxl/jxl-rs/blob/main/LICENSE
 
+## rav1d
+
+`arcthumb.dll` decodes AVIF with [rav1d](https://github.com/memorysafety/rav1d),
+the Rust port of the dav1d AV1 decoder, in the version published as
+[re_rav1d](https://crates.io/crates/re_rav1d). It is linked statically and
+unmodified, and is compiled in by default (the `avif` Cargo feature).
+
+rav1d is licensed under the **BSD 2-Clause License**:
+
+> Copyright © 2018-2019, VideoLAN and dav1d authors
+> Copyright © 2023-2024, VideoLAN, dav1d authors, and Internet Security Research Group
+> All rights reserved.
+>
+> Redistribution and use in source and binary forms, with or without
+> modification, are permitted provided that the following conditions are met:
+>
+> 1. Redistributions of source code must retain the above copyright notice, this
+>    list of conditions and the following disclaimer.
+>
+> 2. Redistributions in binary form must reproduce the above copyright notice,
+>    this list of conditions and the following disclaimer in the documentation
+>    and/or other materials provided with the distribution.
+>
+> THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+> ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+> WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+> DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+> ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+> (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+> LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+> ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+> (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+> SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## avif-parse
+
+`arcthumb.dll` reads the AVIF container with
+[avif-parse](https://github.com/kornelski/avif-parse), linked statically
+and unmodified. It is licensed under the **Mozilla Public License 2.0**
+(https://www.mozilla.org/MPL/2.0/). Its source code is available at
+https://github.com/kornelski/avif-parse and
+https://crates.io/crates/avif-parse.
+
 ## Roboto (font)
 
 `arcthumb.dll` embeds an A–Z / 0–9 subset of **Roboto Bold**

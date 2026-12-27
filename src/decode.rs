@@ -11,11 +11,17 @@
 //! on by default; `--no-default-features` drops it and saves ~2.3 MB
 //! of DLL.
 //!
-//! **AVIF / HEIC** are intentionally not supported. Both require C
-//! library dependencies (`libavif`, `libheif`) that conflict with
-//! the "cargo build alone, no system libraries" philosophy of this
-//! project. They may return in a later phase if pure-Rust decoders
-//! mature enough for production use.
+//! **AVIF** goes through `rav1d`, the Rust port of dav1d, wrapped in
+//! [`avif`]. It lives behind the `avif` Cargo feature, also on by
+//! default.
+//!
+//! **HEIC** goes through Windows itself, see [`heic`], and needs
+//! extensions from Microsoft Store that not every PC has. AVIF files
+//! of a kind [`avif`] doesn't handle get a second chance there.
+
+#[cfg(feature = "avif")]
+mod avif;
+pub mod heic;
 
 use std::error::Error;
 use std::io::Cursor;
@@ -36,6 +42,9 @@ use crate::{alog, limits};
 /// [`decode_for_thumbnail`], which skips a large fraction of the
 /// JPEG decode cost by asking libjpeg for a pre-scaled output.
 pub fn decode_with_limits(name: &str, bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
+    if let Some(brands) = heif_brands(bytes) {
+        return decode_heif(brands, bytes);
+    }
     #[cfg(feature = "jxl")]
     if name.to_ascii_lowercase().ends_with(".jxl") {
         return decode_jxl(bytes);
@@ -61,6 +70,9 @@ pub fn decode_for_thumbnail(
     bytes: &[u8],
     target_px: u32,
 ) -> Result<DynamicImage, Box<dyn Error>> {
+    if let Some(brands) = heif_brands(bytes) {
+        return decode_heif(brands, bytes);
+    }
     #[cfg(feature = "jxl")]
     if name.to_ascii_lowercase().ends_with(".jxl") {
         return decode_jxl(bytes);
@@ -76,6 +88,32 @@ pub fn decode_for_thumbnail(
         Err(e) => alog!("  scaled JPEG decode failed, retrying: {e}"),
     }
     decode_via_image_crate(bytes)
+}
+
+/// The brands of a file in the HEIF container, which both AVIF and HEIC
+/// use: the content of its `ftyp` box, a list of four-letter codes.
+fn heif_brands(bytes: &[u8]) -> Option<&[u8]> {
+    let size = u32::from_be_bytes(*bytes.first_chunk()?) as usize;
+    (bytes.get(4..8)? == b"ftyp").then(|| bytes.get(8..size))?
+}
+
+fn decode_heif(brands: &[u8], bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
+    let is_avif = brands.chunks(4).any(|b| b == b"avif" || b == b"avis");
+    if !is_avif {
+        return heic::decode(bytes);
+    }
+    #[cfg(feature = "avif")]
+    return avif::decode(bytes).or_else(|e| {
+        // Animations and images put together from tiles, for example.
+        if Failure::of(&*e) == Failure::Unsupported {
+            alog!("  AVIF not supported, asking Windows: {e}");
+            heic::decode(bytes).map_err(|_| e)
+        } else {
+            Err(e)
+        }
+    });
+    #[cfg(not(feature = "avif"))]
+    heic::decode(bytes)
 }
 
 /// JPEG magic bytes: every JPEG starts with `FF D8 FF`. Sniffing
@@ -255,6 +293,44 @@ fn decode_jxl(bytes: &[u8]) -> Result<DynamicImage, Box<dyn Error>> {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+
+    /// Check the picture the `quarters.*` fixtures show: red, green,
+    /// blue and white, from the top left. Generous, because Windows
+    /// converts the colours a little differently.
+    pub(super) fn assert_quarters(image: &DynamicImage) {
+        let image = image.to_rgb8();
+        let (w, h) = image.dimensions();
+        for (x, y, want) in [
+            (w / 8, h / 8, [220, 30, 30]),
+            (w * 7 / 8, h / 8, [30, 180, 60]),
+            (w / 8, h * 7 / 8, [30, 60, 200]),
+            (w * 7 / 8, h * 7 / 8, [240, 240, 240]),
+        ] {
+            let got = image.get_pixel(x, y).0;
+            let close = got.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 30);
+            assert!(close, "({x}, {y}) is {got:?}, not {want:?}");
+        }
+    }
+
+    #[cfg(feature = "avif")]
+    #[test]
+    fn avif_is_recognised_whatever_its_name() {
+        let bytes = include_bytes!("../tests/fixtures/quarters.avif");
+        for name in ["a.avif", "a.jpg"] {
+            assert_quarters(&decode_with_limits(name, bytes).expect(name));
+            assert_quarters(&decode_for_thumbnail(name, bytes, 32).expect(name));
+        }
+    }
+
+    #[cfg(feature = "avif")]
+    #[test]
+    fn an_animated_avif_is_unsupported_or_left_to_windows() {
+        let mut bytes = include_bytes!("../tests/fixtures/quarters.avif").to_vec();
+        bytes[8..12].copy_from_slice(b"avis");
+        if let Err(e) = decode_with_limits("a.avif", &bytes) {
+            assert_eq!(Failure::of(&*e), Failure::Unsupported);
+        }
+    }
 
     /// Encode a tiny solid-colour image to PNG bytes via the `image`
     /// crate. Used as a known-good fixture for round-tripping through
