@@ -48,9 +48,13 @@ No pressure. Starring the repo or sending a clear bug report is worth just as mu
 
 ### Image formats inside archives
 
-JPEG, PNG, GIF, BMP, TIFF, ICO, WebP, and JPEG XL. Each format can be individually enabled or disabled in the configuration GUI. AVIF, HEIC, and SVG are not supported yet, mostly because their reference decoders pull in heavy C dependencies.
+JPEG, PNG, GIF, BMP, TIFF, ICO, WebP, JPEG XL, AVIF, and HEIC. Each format can be individually enabled or disabled in the configuration GUI. SVG is not supported.
 
-JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust decoder from the JPEG XL project that Chrome and Firefox also ship. It is compiled in by default and costs about 2.3 MB of DLL; `cargo build --release --no-default-features` leaves it out.
+JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust decoder from the JPEG XL project that Chrome and Firefox also ship. It is compiled in by default and costs about 2.3 MB of DLL.
+
+AVIF decoding uses [rav1d](https://github.com/memorysafety/rav1d), the Rust port of the dav1d decoder, also compiled in by default. `cargo build --release --no-default-features` leaves out both.
+
+HEIC images are decoded by Windows, which needs two extensions from Microsoft Store: [HEIF Image Extensions](https://apps.microsoft.com/detail/9PMMSR1CGPWG) (free) and [HEVC Video Extensions](https://apps.microsoft.com/detail/9NMZLZ57R3T7) (paid). Many PCs already have them. If any are missing, the configuration GUI lists them with links to their Store pages, and ArcThumb prefers the other images in the archive.
 
 ## Installing
 
@@ -69,7 +73,7 @@ Open **ArcThumb Configuration** from the Start menu.
 ![ArcThumb Configuration dialog with extension toggles, sort order, cover preference and the Regenerate thumbnails button](assets/screenshot.png)
 
 - **Enabled extensions** turns ArcThumb on or off per file extension, for both the thumbnail and the preview pane. If another program's handler was registered for an extension, ArcThumb puts it back when you turn that extension off or uninstall.
-- **Image formats used for thumbnails** chooses which image formats (JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, JPEG XL) are eligible when picking a thumbnail from inside an archive. Disabling a format causes ArcThumb to skip files with that extension. This setting does not affect ebooks (EPUB, FB2, MOBI), which use their own metadata to locate the cover.
+- **Image formats used for thumbnails** chooses which image formats (JPEG, PNG, GIF, BMP, TIFF, WebP, ICO, JPEG XL, AVIF, HEIC) are eligible when picking a thumbnail from inside an archive. Disabling a format causes ArcThumb to skip files with that extension. This setting does not affect ebooks (EPUB, FB2, MOBI), which use their own metadata to locate the cover.
 - **Sort order** decides which image counts as "the first one" inside an archive. Natural sort treats `page2.jpg` as smaller than `page10.jpg`. Alphabetical does the opposite. Natural is the default and is usually what you want for numbered images.
 - **Cover image** controls how ArcThumb treats files named `cover.*`, `folder.*`, `thumb.*`, `thumbnail.*`, or `front.*` (matched without regard to case). *Use cover if present, else first page* is the default: it picks one of those names when the archive has one and otherwise falls back to sort order. *Cover only* uses one of those names and shows no thumbnail at all when none exists, so an unrelated ZIP that happens to contain a stray image keeps the plain archive icon instead of borrowing it as a cover. *Always use first page* ignores the names and takes the first image by sort order.
 - **Show an image from the archives inside on folders** puts an archive's thumbnail on the icon of the folder it is in. The first archive by name that has a thumbnail is used, among the enabled extensions. Folders that also hold pictures, videos or other files Windows can show keep the image Windows picks, and folders with their own icon keep that. Folders of CBZ or EPUB files get their image from Windows even with this off.
@@ -288,7 +292,7 @@ The Inno Setup installer does not write any CLSID keys directly. It runs `arcthu
 
 ## Known limitations
 
-- AVIF, HEIC, SVG, and DjVu are not supported.
+- SVG and DjVu are not supported. HEIC needs extensions from Microsoft Store (see above).
 - Animated GIF and animated WebP show only the first frame.
 - Encrypted archives are not supported.
 - Very large archives are skipped by safety limits: ZIP and 7z handle files of any practical size, TAR and RAR are capped at 2 GiB, and image decoding stops at 512 MiB to defend against decompression bombs.

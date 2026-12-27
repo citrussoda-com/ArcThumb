@@ -92,10 +92,18 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
-      # `jxl` is a default feature, so this already covers the jxl-rs
-      # decode path in decode.rs.
+      # `jxl` and `avif` are default features, so this already covers
+      # both decoders.
+      #
+      # HEIC is decoded by extensions from Microsoft Store. The Windows 11
+      # image has them. windows-latest lacks them, so there the tests only
+      # cover their absence. The variable counts when it is set at all,
+      # so it is set for one image only.
       - name: Test
-        run: cargo test
+        shell: bash
+        run: |
+          if [ "${{ matrix.os }}" = windows-11-arm ]; then export ARCTHUMB_EXPECT_HEIC=1; fi
+          cargo test
 
   # Fat LTO + codegen-units=1 on the final crate takes ~3.5 min and can't
   # be cached; that is why each architecture has its own job.

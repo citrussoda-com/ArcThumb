@@ -90,12 +90,18 @@ impl Text {
             (Self::English, Failure::NoCover) => "No cover image found",
             (Self::English, Failure::TooLarge) => "Too large to preview",
             (Self::English, Failure::Unsupported) => "This format is not supported",
+            (Self::English, Failure::NeedsExtension) => {
+                "Windows needs an extension to show HEIC images.\nSee the ArcThumb settings."
+            }
             (Self::English, Failure::Unreadable) => "This file can't be read. It may be damaged.",
             (Self::Japanese, Failure::Password) => "パスワードで保護されています",
             (Self::Japanese, Failure::NoImages) => "表示できる画像がありません",
             (Self::Japanese, Failure::NoCover) => "表紙の画像が見つかりません",
             (Self::Japanese, Failure::TooLarge) => "大きすぎるため表示できません",
             (Self::Japanese, Failure::Unsupported) => "対応していない形式です",
+            (Self::Japanese, Failure::NeedsExtension) => {
+                "HEIC画像の表示にはWindowsの拡張機能が必要です。\nArcThumbの設定画面をご覧ください。"
+            }
             (Self::Japanese, Failure::Unreadable) => {
                 "ファイルを読み取れません。\n壊れている可能性があります。"
             }

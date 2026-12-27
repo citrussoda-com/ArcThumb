@@ -34,6 +34,8 @@ mod resize;
 pub mod settings;
 mod stream;
 
+pub use decode::heic;
+
 use std::panic::catch_unwind;
 
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, S_FALSE, S_OK};

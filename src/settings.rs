@@ -41,6 +41,7 @@ use std::cmp::Ordering;
 use winreg::RegKey;
 use winreg::enums::*;
 
+use crate::decode::heic;
 use crate::registry::EXTENSIONS;
 
 /// How to order image files within an archive before picking the
@@ -170,6 +171,10 @@ pub const SUPPORTED_IMAGE_EXTS: &[&str] = &[
     ".ico",
     #[cfg(feature = "jxl")]
     ".jxl",
+    #[cfg(feature = "avif")]
+    ".avif",
+    ".heic",
+    ".heif",
 ];
 
 /// All supported extensions enabled. Used as the factory default and
@@ -210,8 +215,8 @@ const LEGACY_ENABLED_IMAGE_EXTS_VALUE: &str = "EnabledImageExts";
 /// gives meaning to a mask written by an older build, and resolving
 /// legacy bits through it rather than through the live array is what
 /// makes the migration survive later edits to
-/// [`SUPPORTED_IMAGE_EXTS`]. `.jxl` is deliberately absent: it was
-/// never enabled in a build that wrote this value.
+/// [`SUPPORTED_IMAGE_EXTS`]. `.jxl` and later formats are deliberately
+/// absent: no build that wrote this value had them.
 const LEGACY_IMAGE_EXT_BITS: &[&str] = &[
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif", ".webp", ".ico",
 ];
@@ -474,6 +479,11 @@ impl Settings {
             // Stable, so both halves keep the order from above.
             CoverMode::Prefer => items.sort_by_key(|t| !is_cover_name(t.name())),
             CoverMode::Only => items.retain(|t| is_cover_name(t.name())),
+        }
+        // Without the Windows extensions for HEIC, any other image is a
+        // better choice.
+        if items.iter().any(|t| heic::is_heic_name(t.name())) && !heic::is_supported() {
+            items.sort_by_key(|t| heic::is_heic_name(t.name()));
         }
         items
     }
@@ -779,6 +789,20 @@ mod tests {
         assert_eq!(
             Settings::default().rank_images(names),
             ["a/cover.png", "x/cover.jpg", "p2.jpg", "p10.jpg"]
+        );
+    }
+
+    #[test]
+    fn heic_comes_last_where_windows_cannot_decode_it() {
+        let names = ["IMG_1.HEIC", "IMG_2.JPG", "IMG_3.heif", "IMG_4.png"];
+        let want = if heic::is_supported() {
+            names
+        } else {
+            ["IMG_2.JPG", "IMG_4.png", "IMG_1.HEIC", "IMG_3.heif"]
+        };
+        assert_eq!(
+            Settings::default().rank_images(names.map(String::from).to_vec()),
+            want
         );
     }
 
@@ -1322,11 +1346,11 @@ mod tests {
         // formats it cannot decode. It has nothing to clear, so the
         // formats it does know stay enabled.
         assert_eq!(
-            mask_from_disabled_list(".avif,.heic,.djvu"),
+            mask_from_disabled_list(".svg,.psd,.djvu"),
             default_enabled_image_exts_mask()
         );
         // A mix of known and unknown clears only the known one.
-        assert_eq!(mask_from_disabled_list(".avif,.png"), mask_without(".png"));
+        assert_eq!(mask_from_disabled_list(".svg,.png"), mask_without(".png"));
     }
 
     #[test]
@@ -1395,7 +1419,7 @@ mod tests {
             assert!(bit_for_ext(ext).is_some(), "{ext} must resolve");
             assert_eq!(bit_for_ext(&ext.to_uppercase()), bit_for_ext(ext));
         }
-        assert!(bit_for_ext(".avif").is_none());
+        assert!(bit_for_ext(".svg").is_none());
         assert!(bit_for_ext("").is_none());
         assert!(
             bit_for_ext("jpg").is_none(),
