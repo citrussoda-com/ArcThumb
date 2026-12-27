@@ -4,6 +4,11 @@
 ;   cargo build --release
 ;   iscc installer\arcthumb.iss
 ;
+; That packs the x64 build only. Releases also carry the ARM64 build, in
+; the same setup, and setup installs the one that fits the PC:
+;   cargo build --release --target aarch64-pc-windows-msvc
+;   iscc /DArm64 installer\arcthumb.iss
+;
 ; Output: target\installer\ArcThumb-Setup.exe
 ;
 ; The installer supports BOTH per-user and per-machine modes via the
@@ -83,9 +88,16 @@ WizardStyle=modern
 ; switches when invoked with --scope machine.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
-; 64-bit Explorer needs a 64-bit shell extension DLL.
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; 64-bit Explorer needs a 64-bit shell extension DLL, and on ARM64 it
+; needs an ARM64 one. `x64compatible` alone leaves out Windows 10 on
+; ARM64, which can't run x64 programs.
+#ifdef Arm64
+ArchitecturesAllowed=x64compatible or arm64
+ArchitecturesInstallIn64BitMode=x64compatible or arm64
+#else
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
+#endif
 ; Show the config exe as the icon in Apps & Features. The exe's
 ; embedded icon (resource ID 1, set up by `resources/arcthumb-config.rc`)
 ; is what Apps & Features actually displays.
@@ -110,10 +122,14 @@ english.SupportUrl=https://citrussoda.com/en/arcthumb/sponsor
 japanese.SupportUrl=https://citrussoda.com/arcthumb/sponsor
 
 [Files]
-; Shell extension DLL — the actual thumbnail provider.
-Source: "..\target\release\arcthumb.dll";        DestDir: "{app}"; Flags: ignoreversion
-; Configuration GUI + CLI installer/uninstaller helper.
-Source: "..\target\release\arcthumb-config.exe"; DestDir: "{app}"; Flags: ignoreversion
+; arcthumb.dll: shell extension, the actual thumbnail provider.
+; arcthumb-config.exe: configuration GUI + CLI installer/uninstaller helper.
+Source: "..\target\release\arcthumb.dll";        DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+Source: "..\target\release\arcthumb-config.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+#ifdef Arm64
+Source: "..\target\aarch64-pc-windows-msvc\release\arcthumb.dll";        DestDir: "{app}"; Flags: ignoreversion solidbreak; Check: IsArm64
+Source: "..\target\aarch64-pc-windows-msvc\release\arcthumb-config.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+#endif
 ; Dual-license text files.
 Source: "..\LICENSE-MIT";                        DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE";                     DestDir: "{app}"; Flags: ignoreversion

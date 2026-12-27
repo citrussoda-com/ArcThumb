@@ -31,7 +31,8 @@ default = ["jxl", "avif"]
 # `is_x86_feature_detected!`, so these flags only decide what gets
 # compiled in. We take sse42 + avx and skip avx512, which costs
 # another ~435 KB and is fused off on consumer Intel chips from 12th
-# gen onward.
+# gen onward. `neon` is the ARM64 counterpart. The features for the
+# other architecture have no effect on a build.
 jxl = ["dep:jxl-image-rs-integration"]
 # AVIF decoding via rav1d, the Rust port of dav1d. On by default.
 avif = ["dep:avif-parse", "dep:rav1d"]
@@ -106,6 +107,7 @@ jpeg-decoder = "0.3"
 jxl-image-rs-integration = { version = "0.8", optional = true, default-features = false, features = [
     "sse42",
     "avx",
+    "neon",
 ] }
 # AVIF: the container parser and the AV1 decoder. `asm` stays off
 # because it needs NASM to build; one 4K picture then takes about half

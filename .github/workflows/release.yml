@@ -2,8 +2,8 @@
 # warrants a version bump (Conventional Commits), and if so:
 #
 #   1. Update Cargo.toml + Cargo.lock + installer/arcthumb.iss
-#   2. Build the release DLL and arcthumb-config.exe
-#   3. Compile the Inno Setup installer
+#   2. Build the release DLL and arcthumb-config.exe, for x64 and ARM64
+#   3. Compile the Inno Setup installer that carries both
 #   4. Commit the version bump and create a `vX.Y.Z` tag
 #   5. Publish a GitHub Release with ArcThumb-Setup.exe attached
 #   6. (separate job) Submit a manifest PR to microsoft/winget-pkgs
@@ -119,6 +119,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+          targets: aarch64-pc-windows-msvc
 
       - name: Cache cargo
         if: steps.gate.outputs.publish == 'true'
@@ -142,14 +143,20 @@ jobs:
 
       - name: Build release binaries
         if: steps.gate.outputs.publish == 'true'
-        run: cargo build --release
+        run: |
+          cargo build --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --target aarch64-pc-windows-msvc
 
       - name: Build Inno Setup installer
         if: steps.gate.outputs.publish == 'true'
         uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05 # v1.3.0
         with:
           path: installer/arcthumb.iss
-          options: /O+
+          # One option per line.
+          options: |
+            /O+
+            /DArm64
 
       - name: Verify installer exists
         if: steps.gate.outputs.publish == 'true'
@@ -250,6 +257,9 @@ jobs:
           # override wingetcreate fails with "Multiple matches found".
           # Adding a third installer entry later means adding a third
           # --urls argument with its own scope override.
+          # The exe also carries the ARM64 build. It needs no entry of its
+          # own: winget falls back to x64 on ARM64, and setup then installs
+          # the ARM64 files.
           $url = "https://github.com/${{ github.repository }}/releases/download/v$env:VERSION/ArcThumb-Setup.exe"
           .\wingetcreate.exe update CitrusSoda.ArcThumb `
             --version $env:VERSION `
