@@ -185,7 +185,10 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Normally done in 2 to 7 minutes. Now and then the runner stops
+    # responding during this test, whichever setup it installs. Re-run the
+    # job then.
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
