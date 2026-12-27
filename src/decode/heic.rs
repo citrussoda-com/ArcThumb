@@ -13,9 +13,11 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows::core::w;
 
 use crate::failure::Failure;
 use crate::limits;
@@ -23,28 +25,58 @@ use crate::limits;
 /// A 16 x 16 HEIC image, to find out whether this PC can decode one.
 const PROBE: &[u8] = include_bytes!("../../assets/probe.heic");
 
+/// The extensions from Microsoft Store that this PC lacks for HEIC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Support {
-    Ready,
-    /// Needs "HEIF Image Extensions" from Microsoft Store.
-    NoContainer,
-    /// Needs "HEVC Video Extensions" from Microsoft Store.
-    NoCodec,
+pub struct Missing {
+    /// "HEIF Image Extensions", for the container.
+    pub heif: bool,
+    /// "HEVC Video Extensions", for the image data.
+    pub hevc: bool,
 }
 
-/// Can this PC decode HEIC images right now?
-pub fn support() -> Support {
+impl Missing {
+    pub const NOTHING: Self = Self {
+        heif: false,
+        hevc: false,
+    };
+}
+
+/// What this PC needs before it can decode HEIC images.
+pub fn missing() -> Missing {
     match decode_pixels(PROBE) {
-        Ok(_) => Support::Ready,
-        Err(Step::Open(_)) => Support::NoContainer,
-        Err(_) => Support::NoCodec,
+        Ok(_) => Missing::NOTHING,
+        // Without the first extension, decoding never gets to the second.
+        Err(Step::Open(_)) => Missing {
+            heif: true,
+            hevc: !is_hevc_installed(),
+        },
+        Err(_) => Missing {
+            heif: false,
+            hevc: true,
+        },
     }
 }
 
-/// [`support`] as it was when this process first asked.
+/// Does the current user have HEVC Video Extensions? The paid package
+/// and the one from PC manufacturers may differ in the last letter.
+fn is_hevc_installed() -> bool {
+    [
+        w!("Microsoft.HEVCVideoExtension_8wekyb3d8bbwe"),
+        w!("Microsoft.HEVCVideoExtensions_8wekyb3d8bbwe"),
+    ]
+    .into_iter()
+    .any(|family| {
+        let (mut count, mut length) = (0, 0);
+        // Without buffers it fails, but still reports the count.
+        let _ = unsafe { GetPackagesByPackageFamily(family, &mut count, None, &mut length, None) };
+        count > 0
+    })
+}
+
+/// Could this PC decode HEIC images when this process first asked?
 pub fn is_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| support() == Support::Ready)
+    *SUPPORTED.get_or_init(|| decode_pixels(PROBE).is_ok())
 }
 
 /// Is this the name of an image that only [`decode`] can handle?
@@ -149,16 +181,17 @@ mod tests {
     #[test]
     fn decodes_or_asks_for_the_extension() {
         if std::env::var_os("ARCTHUMB_EXPECT_HEIC").is_some() {
-            assert_eq!(support(), Support::Ready);
+            assert_eq!(missing(), Missing::NOTHING);
+            assert!(is_hevc_installed());
         }
         match decode(QUARTERS) {
             Ok(image) => {
-                assert_eq!(support(), Support::Ready);
+                assert_eq!(missing(), Missing::NOTHING);
                 assert_eq!((image.width(), image.height()), (64, 48));
                 assert_quarters(&image);
             }
             Err(e) => {
-                assert_ne!(support(), Support::Ready);
+                assert_ne!(missing(), Missing::NOTHING);
                 assert_eq!(Failure::of(&*e), Failure::NeedsExtension);
             }
         }

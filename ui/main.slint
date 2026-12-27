@@ -255,9 +255,9 @@ export component MainWindow inherits Window {
     // Image formats eligible as thumbnail sources inside archives.
     // Parallel to `arcthumb::settings::SUPPORTED_IMAGE_EXTS`.
     in property <[ExtensionEntry]> image_extensions;
-    // What Windows lacks to decode HEIC: 0 = nothing, 1 = HEIF Image
-    // Extensions, 2 = HEVC Video Extensions.
-    in property <int> missing_heic_extension;
+    // The Microsoft Store extensions that Windows lacks to decode HEIC.
+    in property <bool> heif_missing;
+    in property <bool> hevc_missing;
     // Which archive extensions get the identification overlay.
     // Parallel to `arcthumb::registry::EXTENSIONS`, like `extensions`.
     in property <[ExtensionEntry]> overlay_extensions;
@@ -324,8 +324,9 @@ export component MainWindow inherits Window {
     callback toggle_extension(int);
     // Same contract for the image-format toggle list.
     callback toggle_image_extension(int);
-    // The Store button of the note about `missing_heic_extension`.
-    callback heic_store_clicked();
+    // The Store buttons for the missing HEIC extensions.
+    callback heif_store_clicked();
+    callback hevc_store_clicked();
     // And for the per-extension overlay list.
     callback toggle_overlay_extension(int);
 
@@ -456,22 +457,25 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.missing_heic_extension != 0: HorizontalLayout {
+                    if root.heif_missing || root.hevc_missing: VerticalLayout {
                         vertical-stretch: 0;
-                        spacing: 10px;
+                        spacing: 8px;
                         Text {
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
                             wrap: word-wrap;
-                            text: root.missing_heic_extension == 1
-                                ? @tr("To show .heic and .heif images, Windows needs the free HEIF Image Extensions.")
-                                : @tr("To show .heic and .heif images, Windows needs the HEVC Video Extensions, which cost a small fee.");
+                            text: root.heif_missing && root.hevc_missing
+                                ? @tr("To show .heic and .heif images, Windows needs both of these extensions from Microsoft Store.")
+                                : @tr("To show .heic and .heif images, Windows needs this extension from Microsoft Store.");
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            Button {
-                                text: @tr("Open Microsoft Store");
-                                clicked => { root.heic_store_clicked(); }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            if root.heif_missing: Button {
+                                text: @tr("HEIF Image Extensions (free)");
+                                clicked => { root.heif_store_clicked(); }
+                            }
+                            if root.hevc_missing: Button {
+                                text: @tr("HEVC Video Extensions (paid)");
+                                clicked => { root.hevc_store_clicked(); }
                             }
                         }
                     }
@@ -953,5 +957,6 @@ export component MainWindowPreview inherits MainWindow {
         { name: ".heic", enabled: true  },
         { name: ".heif", enabled: true  },
     ];
-    missing_heic_extension: 2;
+    heif_missing: true;
+    hevc_missing: true;
 }

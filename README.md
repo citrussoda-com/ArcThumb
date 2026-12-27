@@ -54,7 +54,7 @@ JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust 
 
 AVIF decoding uses [rav1d](https://github.com/memorysafety/rav1d), the Rust port of the dav1d decoder, also compiled in by default. `cargo build --release --no-default-features` leaves out both.
 
-HEIC images are decoded by Windows, which needs two extensions from Microsoft Store: [HEIF Image Extensions](https://apps.microsoft.com/detail/9PMMSR1CGPWG) (free) and [HEVC Video Extensions](https://apps.microsoft.com/detail/9NMZLZ57R3T7) (paid). Many PCs already have them. If one is missing, the configuration GUI says which, and ArcThumb prefers the other images in the archive.
+HEIC images are decoded by Windows, which needs two extensions from Microsoft Store: [HEIF Image Extensions](https://apps.microsoft.com/detail/9PMMSR1CGPWG) (free) and [HEVC Video Extensions](https://apps.microsoft.com/detail/9NMZLZ57R3T7) (paid). Many PCs already have them. If any are missing, the configuration GUI lists them with links to their Store pages, and ArcThumb prefers the other images in the archive.
 
 ## Installing
 

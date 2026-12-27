@@ -75,7 +75,7 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
     let state = Rc::new(RefCell::new(initial_model));
     let diagnosis = Diagnosis::attach(&window, &state, &lists);
     diagnosis.refresh();
-    show_heic_support(&window, heic::support());
+    show_missing_for_heic(&window, heic::missing());
 
     // OK
     {
@@ -100,23 +100,14 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
             if let Some(w) = weak.upgrade() {
                 let _ = apply_changes(&w, &state, &lists);
                 diagnosis.refresh();
-                show_heic_support(&w, heic::support());
+                show_missing_for_heic(&w, heic::missing());
             }
         });
     }
 
     // The note about HEIC → Microsoft Store
-    {
-        let weak = window.as_weak();
-        window.on_heic_store_clicked(move || {
-            if let Some(w) = weak.upgrade() {
-                update::open_url(match w.get_missing_heic_extension() {
-                    1 => HEIF_IMAGE_EXTENSIONS_URL,
-                    _ => HEVC_VIDEO_EXTENSIONS_URL,
-                });
-            }
-        });
-    }
+    window.on_heif_store_clicked(|| update::open_url(HEIF_IMAGE_EXTENSIONS_URL));
+    window.on_hevc_store_clicked(|| update::open_url(HEVC_VIDEO_EXTENSIONS_URL));
 
     // Cancel
     {
@@ -208,12 +199,9 @@ const HEIF_IMAGE_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9PMMS
 /// The paid one. The free one is only offered on some manufacturers' PCs.
 const HEVC_VIDEO_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9NMZLZ57R3T7";
 
-fn show_heic_support(window: &MainWindow, support: heic::Support) {
-    window.set_missing_heic_extension(match support {
-        heic::Support::Ready => 0,
-        heic::Support::NoContainer => 1,
-        heic::Support::NoCodec => 2,
-    });
+fn show_missing_for_heic(window: &MainWindow, missing: heic::Missing) {
+    window.set_heif_missing(missing.heif);
+    window.set_hevc_missing(missing.hevc);
 }
 
 /// The toggle lists ArcThumb exposes in the GUI: the per-archive
@@ -1048,13 +1036,10 @@ mod tests {
         // ---- the note about HEIC --------------------------------
         {
             let window = MainWindow::new().expect("create MainWindow");
-            for (support, note) in [
-                (heic::Support::Ready, 0),
-                (heic::Support::NoContainer, 1),
-                (heic::Support::NoCodec, 2),
-            ] {
-                show_heic_support(&window, support);
-                assert_eq!(window.get_missing_heic_extension(), note);
+            for (heif, hevc) in [(true, true), (true, false), (false, true), (false, false)] {
+                show_missing_for_heic(&window, heic::Missing { heif, hevc });
+                assert_eq!(window.get_heif_missing(), heif);
+                assert_eq!(window.get_hevc_missing(), hevc);
             }
         }
 
