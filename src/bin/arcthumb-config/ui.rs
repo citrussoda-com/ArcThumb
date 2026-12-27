@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use arcthumb::elevation;
+use arcthumb::heic;
 use arcthumb::registry::Scope;
 use arcthumb::settings::{SUPPORTED_IMAGE_EXTS, Settings, SortOrder};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, VecModel};
@@ -74,6 +75,7 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
     let state = Rc::new(RefCell::new(initial_model));
     let diagnosis = Diagnosis::attach(&window, &state, &lists);
     diagnosis.refresh();
+    show_heic_support(&window, heic::support());
 
     // OK
     {
@@ -98,6 +100,20 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
             if let Some(w) = weak.upgrade() {
                 let _ = apply_changes(&w, &state, &lists);
                 diagnosis.refresh();
+                show_heic_support(&w, heic::support());
+            }
+        });
+    }
+
+    // The note about HEIC → Microsoft Store
+    {
+        let weak = window.as_weak();
+        window.on_heic_store_clicked(move || {
+            if let Some(w) = weak.upgrade() {
+                update::open_url(match w.get_missing_heic_extension() {
+                    1 => HEIF_IMAGE_EXTENSIONS_URL,
+                    _ => HEVC_VIDEO_EXTENSIONS_URL,
+                });
             }
         });
     }
@@ -186,6 +202,19 @@ pub fn run_gui() -> Result<(), slint::PlatformError> {
 // =============================================================================
 // Extension-list bundle
 // =============================================================================
+
+/// Free, and part of most Windows 11 installations.
+const HEIF_IMAGE_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9PMMSR1CGPWG";
+/// The paid one. The free one is only offered on some manufacturers' PCs.
+const HEVC_VIDEO_EXTENSIONS_URL: &str = "https://apps.microsoft.com/detail/9NMZLZ57R3T7";
+
+fn show_heic_support(window: &MainWindow, support: heic::Support) {
+    window.set_missing_heic_extension(match support {
+        heic::Support::Ready => 0,
+        heic::Support::NoContainer => 1,
+        heic::Support::NoCodec => 2,
+    });
+}
 
 /// The toggle lists ArcThumb exposes in the GUI: the per-archive
 /// shell registration list, the per-image-format thumbnail
@@ -1013,6 +1042,19 @@ mod tests {
                 let index = LanguageChoice::Fixed(tag).to_index() as usize;
                 assert_eq!(index, i + 1);
                 assert_eq!(names.row_data(index).unwrap(), locale::native_name(tag));
+            }
+        }
+
+        // ---- the note about HEIC --------------------------------
+        {
+            let window = MainWindow::new().expect("create MainWindow");
+            for (support, note) in [
+                (heic::Support::Ready, 0),
+                (heic::Support::NoContainer, 1),
+                (heic::Support::NoCodec, 2),
+            ] {
+                show_heic_support(&window, support);
+                assert_eq!(window.get_missing_heic_extension(), note);
             }
         }
 

@@ -88,10 +88,33 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
-      # `jxl` is a default feature, so this already covers the jxl-rs
-      # decode path in decode.rs.
+      # `jxl` and `avif` are default features, so this already covers
+      # both decoders.
       - name: Test
         run: cargo test
+
+  # HEIC is decoded by extensions from Microsoft Store. windows-latest
+  # lacks them, so there the tests only cover their absence. The
+  # Windows 11 image has them.
+  heic:
+    name: HEIC
+    runs-on: windows-11-arm
+    env:
+      ARCTHUMB_EXPECT_HEIC: 1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Test
+        run: cargo test --lib -- heic
 
   release:
     name: Build (release)

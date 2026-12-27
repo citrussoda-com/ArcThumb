@@ -255,6 +255,9 @@ export component MainWindow inherits Window {
     // Image formats eligible as thumbnail sources inside archives.
     // Parallel to `arcthumb::settings::SUPPORTED_IMAGE_EXTS`.
     in property <[ExtensionEntry]> image_extensions;
+    // What Windows lacks to decode HEIC: 0 = nothing, 1 = HEIF Image
+    // Extensions, 2 = HEVC Video Extensions.
+    in property <int> missing_heic_extension;
     // Which archive extensions get the identification overlay.
     // Parallel to `arcthumb::registry::EXTENSIONS`, like `extensions`.
     in property <[ExtensionEntry]> overlay_extensions;
@@ -321,6 +324,8 @@ export component MainWindow inherits Window {
     callback toggle_extension(int);
     // Same contract for the image-format toggle list.
     callback toggle_image_extension(int);
+    // The Store button of the note about `missing_heic_extension`.
+    callback heic_store_clicked();
     // And for the per-extension overlay list.
     callback toggle_overlay_extension(int);
 
@@ -447,6 +452,26 @@ export component MainWindow inherits Window {
                                 toggled => {
                                     root.toggle_image_extension(i);
                                 }
+                            }
+                        }
+                    }
+
+                    if root.missing_heic_extension != 0: HorizontalLayout {
+                        vertical-stretch: 0;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            text: root.missing_heic_extension == 1
+                                ? @tr("To show .heic and .heif images, Windows needs the free HEIF Image Extensions.")
+                                : @tr("To show .heic and .heif images, Windows needs the HEVC Video Extensions, which cost a small fee.");
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: @tr("Open Microsoft Store");
+                                clicked => { root.heic_store_clicked(); }
                             }
                         }
                     }
@@ -923,5 +948,10 @@ export component MainWindowPreview inherits MainWindow {
         { name: ".tif",  enabled: true  },
         { name: ".webp", enabled: true  },
         { name: ".ico",  enabled: true  },
+        { name: ".jxl",  enabled: true  },
+        { name: ".avif", enabled: true  },
+        { name: ".heic", enabled: true  },
+        { name: ".heif", enabled: true  },
     ];
+    missing_heic_extension: 2;
 }

@@ -27,6 +27,8 @@ pub enum Failure {
     /// An archive or image format, or a compression method, that
     /// ArcThumb can't read.
     Unsupported,
+    /// HEIC, on a PC without the Windows extensions for it.
+    NeedsExtension,
     /// Everything else. Usually the file is damaged.
     Unreadable,
 }
