@@ -54,7 +54,7 @@ JPEG XL decoding uses [jxl-rs](https://github.com/libjxl/jxl-rs), the pure-Rust 
 
 ## Installing
 
-Download `ArcThumb-Setup.exe` from [Releases](https://github.com/citrussoda-com/ArcThumb/releases) and run it. By default the installer is per-user, so Windows will not prompt for admin rights. Right-click the installer and choose **Run as administrator** (or accept the UAC dialog) to install machine-wide instead — required when Explorer runs at high integrity, such as Windows Sandbox or some enterprise lockdowns. New files get thumbnails immediately. The preview pane is enabled by default; press `Alt+P` in Explorer to open it.
+Download `ArcThumb-Setup.exe` from [Releases](https://github.com/citrussoda-com/ArcThumb/releases) and run it. It installs the x64 or the ARM64 build, whichever fits your PC. By default the installer is per-user, so Windows will not prompt for admin rights. Right-click the installer and choose **Run as administrator** (or accept the UAC dialog) to install machine-wide instead — required when Explorer runs at high integrity, such as Windows Sandbox or some enterprise lockdowns. New files get thumbnails immediately. The preview pane is enabled by default; press `Alt+P` in Explorer to open it.
 
 To uninstall, use **Settings → Apps → Installed apps**, find `ArcThumb`, and remove it. The program files, the shell extension's registry entries, and any temporary files left by an interrupted RAR thumbnail are removed. Your settings stay in `HKCU\Software\ArcThumb`, so reinstalling picks them up again. To remove them as well, run this in PowerShell after uninstalling:
 
@@ -103,6 +103,14 @@ target\release\arcthumb-config.exe --uninstall # undo (cleans both hives best-ef
 
 iscc installer\arcthumb.iss                    # build the installer
 # output: target\installer\ArcThumb-Setup.exe
+```
+
+The published installer also carries an ARM64 build, because Explorer on Windows on ARM can only load ARM64 shell extensions. To build that one, add the ARM64 MSVC build tools in the Visual Studio Installer, then:
+
+```sh
+rustup target add aarch64-pc-windows-msvc
+cargo build --release --target aarch64-pc-windows-msvc
+iscc /DArm64 installer\arcthumb.iss            # needs the x64 build from above too
 ```
 
 ### Reinstalling after a DLL change

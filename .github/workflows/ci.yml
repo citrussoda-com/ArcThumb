@@ -1,14 +1,14 @@
 # CI: build, test, format and clippy on every push and PR that touches
 # more than docs.
 #
-# Runs only on windows-latest because ArcThumb is a Windows shell
-# extension and there is no point compiling it elsewhere.
+# Runs only on Windows because ArcThumb is a Windows shell extension and
+# there is no point compiling it elsewhere. Tests and the installer run
+# on x64 and on ARM64.
 #
-# Lint, test and the release build run in parallel. The installer job
-# then takes the installer made from the release build and runs it, so
-# packaging problems show up here and not in release.yml, which only
-# runs on main. The repository is public, so parallel Windows jobs cost
-# nothing extra.
+# Lint, test and the release builds run in parallel. Then the installer is
+# made from the release builds and run, so packaging problems show up here
+# and not in release.yml, which only runs on main. The repository is
+# public, so parallel Windows jobs cost nothing extra.
 #
 # Clippy runs with `-D warnings`: the codebase is warning-clean and
 # any new warning fails the build.
@@ -75,7 +75,11 @@ jobs:
 
   test:
     name: Test
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -93,8 +97,19 @@ jobs:
       - name: Test
         run: cargo test
 
+  # Fat LTO + codegen-units=1 on the final crate takes ~3.5 min and can't
+  # be cached; that is why each architecture has its own job.
   release:
-    name: Build (release)
+    name: Build (release, ${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            args: ""
+            dir: target/release
+          - arch: arm64
+            args: --target aarch64-pc-windows-msvc
+            dir: target/aarch64-pc-windows-msvc/release
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -102,23 +117,57 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/develop' }}
 
-      # Fat LTO + codegen-units=1 on the final crate takes ~3.5 min
-      # and can't be cached; that is why this has its own job.
       - name: Build
-        run: cargo build --release
+        run: cargo build --release ${{ matrix.args }}
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: |
+            ${{ matrix.dir }}/arcthumb.dll
+            ${{ matrix.dir }}/arcthumb-config.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package installer
+    needs: release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download x64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries-x64
+          path: target/release
+
+      - name: Download ARM64 binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: binaries-arm64
+          path: target/aarch64-pc-windows-msvc/release
 
       # Same action and options as release.yml.
       - name: Build Inno Setup installer
         uses: Minionguyjpro/Inno-Setup-Action@36e43b836ce2c78d21787b1f7183caf85c60ba05 # v1.3.0
         with:
           path: installer/arcthumb.iss
-          options: /O+
+          # One option per line.
+          options: |
+            /O+
+            /DArm64
 
       - name: Upload installer
         uses: actions/upload-artifact@v7
@@ -130,8 +179,12 @@ jobs:
 
   installer:
     name: Installer
-    needs: release
-    runs-on: windows-latest
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - name: Checkout
