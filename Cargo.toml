@@ -81,7 +81,7 @@ tar = "0.4"
 # Streaming XML parser used by the ebook backends (EPUB, FB2). Pure
 # Rust, no allocator surprises, already used by widely-deployed crates
 # like `zip` so it pulls in little that is new.
-quick-xml = "0.42"
+quick-xml = "0.43"
 # Used by the FB2 backend to decode the base64-encoded images that
 # FictionBook embeds inline in the document. Pure Rust, ~25 KB.
 base64 = "0.23"
