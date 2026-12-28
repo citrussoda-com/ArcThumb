@@ -75,7 +75,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # the BCJ filters are always compiled in, which is what the old crate
 # gave us. The `compress` feature is re-enabled for tests only (see
 # dev-dependencies) so the unit tests can build fixtures in memory.
-sevenz-rust2 = { version = "0.23", default-features = false }
+sevenz-rust2 = { version = "0.30", default-features = false }
 unrar = "0.5"
 tar = "0.4"
 # Streaming XML parser used by the ebook backends (EPUB, FB2). Pure
@@ -171,7 +171,7 @@ rspolib = "0.1"
 # The archive unit tests build 7z fixtures in memory with
 # `ArchiveWriter`, which lives behind the `compress` feature. Cargo's
 # resolver keeps dev-dependency features out of the release DLL.
-sevenz-rust2 = { version = "0.23", default-features = false, features = ["compress"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress"] }
 # Headless backend for Slint so the arcthumb-config GUI tests can
 # create real Slint components and exercise the property setters /
 # getters / callbacks without bringing up a window or requiring a
