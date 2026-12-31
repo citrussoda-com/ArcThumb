@@ -50,7 +50,8 @@
 ; Explorer keeps arcthumb.dll loaded for the folder thumbnails. Windows
 ; lets a loaded DLL be renamed but not replaced, so [Code] moves it out
 ; of the way before an upgrade and before uninstalling. Without that,
-; setup would have to close Explorer.
+; setup would have to close Explorer. The settings program is moved the
+; same way before an upgrade, so its window can stay open.
 
 #define MyAppName       "ArcThumb"
 #define MyAppVersion    "0.7.2"
@@ -103,6 +104,12 @@ ArchitecturesInstallIn64BitMode=x64os
 ; is what Apps & Features actually displays.
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
+; Don't look for programs that use our files (Windows' Restart Manager).
+; With that on, replacing arcthumb-config.exe right after it had run now
+; and then froze the whole machine: about 1 in 70 upgrades in a loop on
+; GitHub's Windows runners, none in over 800 without it. [Code] moves
+; files in use out of the way instead.
+CloseApplications=no
 ; Icon for the installer .exe itself (`ArcThumb-Setup.exe`).
 SetupIconFile=..\assets\icon.ico
 
@@ -155,16 +162,14 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall"; \
 [Code]
 var
   SupportNoteBuilt: Boolean;
-  // Where PrepareToInstall put the installed DLL, or empty.
-  MovedDll: String;
+  // Where PrepareToInstall put the installed files, or empty.
+  MovedDll, MovedExe: String;
 
-// Delete the DLLs that earlier upgrades moved aside. One that is still
-// loaded stays until the next upgrade or the uninstall.
-procedure DeleteMovedDlls;
+procedure DeleteMatching(const Pattern: String);
 var
   Found: TFindRec;
 begin
-  if FindFirst(ExpandConstant('{app}\arcthumb.old*.dll'), Found) then
+  if FindFirst(ExpandConstant('{app}\') + Pattern, Found) then
   try
     repeat
       DeleteFile(ExpandConstant('{app}\') + Found.Name);
@@ -174,65 +179,92 @@ begin
   end;
 end;
 
-// Runs before setup looks for files that are in use.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+// Delete the files that earlier upgrades moved aside. One that is still
+// in use stays until the next upgrade or the uninstall.
+procedure DeleteMovedFiles;
+begin
+  DeleteMatching('arcthumb.old*.dll');
+  DeleteMatching('arcthumb-config.old*.exe');
+end;
+
+// Rename {app}\<Name><Ext> to the first free {app}\<Name>.old<n><Ext>.
+// Returns the new path, or empty if nothing was moved.
+function MoveAside(const Name, Ext: String): String;
 var
-  Dll: String;
+  Current: String;
   I: Integer;
 begin
   Result := '';
-  Dll := ExpandConstant('{app}\arcthumb.dll');
-  if not FileExists(Dll) then
+  Current := ExpandConstant('{app}\') + Name + Ext;
+  if not FileExists(Current) then
     Exit;
-  DeleteMovedDlls;
   I := 1;
-  while FileExists(ExpandConstant('{app}\arcthumb.old') + IntToStr(I) + '.dll') do
+  while FileExists(ExpandConstant('{app}\') + Name + '.old' + IntToStr(I) + Ext) do
     I := I + 1;
-  MovedDll := ExpandConstant('{app}\arcthumb.old') + IntToStr(I) + '.dll';
-  if not RenameFile(Dll, MovedDll) then
-    MovedDll := '';
+  Result := ExpandConstant('{app}\') + Name + '.old' + IntToStr(I) + Ext;
+  if not RenameFile(Current, Result) then
+    Result := '';
 end;
 
-// Put the DLL back if setup stopped before installing the new one.
+// Runs before setup copies any file.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  DeleteMovedFiles;
+  MovedDll := MoveAside('arcthumb', '.dll');
+  MovedExe := MoveAside('arcthumb-config', '.exe');
+end;
+
+procedure PutBack(const Moved, Name: String);
+var
+  Original: String;
+begin
+  if Moved = '' then
+    Exit;
+  Original := ExtractFilePath(Moved) + Name;
+  if not FileExists(Original) then
+    RenameFile(Moved, Original);
+end;
+
+// Put the files back if setup stopped before installing the new ones.
 procedure DeinitializeSetup;
-var
-  Dll: String;
 begin
-  if MovedDll = '' then
-    Exit;
-  Dll := ExtractFilePath(MovedDll) + 'arcthumb.dll';
-  if not FileExists(Dll) then
-    RenameFile(MovedDll, Dll);
+  PutBack(MovedDll, 'arcthumb.dll');
+  PutBack(MovedExe, 'arcthumb-config.exe');
 end;
 
-// Get a DLL out of the program folder, so that the folder can go away
-// even while Explorer has the DLL loaded.
-procedure RemoveDll(const Name: String);
-var
-  Target: String;
-begin
-  if DeleteFile(ExpandConstant('{app}\') + Name) then
-    Exit;
-  Target := GenerateUniqueName(GetTempDir, '.dll');
-  if RenameFile(ExpandConstant('{app}\') + Name, Target) and IsAdmin then
-    // Delete it at the next restart. Only administrators can ask for that.
-    RestartReplace(Target, '');
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+// Get files that match out of the program folder, so that the folder can
+// go away even while a DLL is loaded or an old settings window is open.
+procedure RemoveMatching(const Name, Ext: String);
 var
   Found: TFindRec;
+  Current, Target: String;
 begin
-  if CurUninstallStep <> usUninstall then
-    Exit;
-  if FindFirst(ExpandConstant('{app}\arcthumb*.dll'), Found) then
+  if FindFirst(ExpandConstant('{app}\') + Name + Ext, Found) then
   try
     repeat
-      RemoveDll(Found.Name);
+      Current := ExpandConstant('{app}\') + Found.Name;
+      if not DeleteFile(Current) then
+      begin
+        Target := GenerateUniqueName(GetTempDir, Ext);
+        if RenameFile(Current, Target) and IsAdmin then
+          // Delete it at the next restart. Only administrators can ask
+          // for that.
+          RestartReplace(Target, '');
+      end;
     until not FindNext(Found);
   finally
     FindClose(Found);
   end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  RemoveMatching('arcthumb*', '.dll');
+  // Not arcthumb-config.exe itself: [UninstallRun] still needs it.
+  RemoveMatching('arcthumb-config.old*', '.exe');
 end;
 
 // Open the support page in the user's default browser. "AsOriginalUser"
@@ -315,7 +347,7 @@ var
 begin
   if CurStep <> ssPostInstall then
     Exit;
-  DeleteMovedDlls;
+  DeleteMovedFiles;
   if IsAdminInstallMode then
     Params := '--install --scope machine'
   else

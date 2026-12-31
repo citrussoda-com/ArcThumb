@@ -505,7 +505,7 @@ impl Drop for Running {
 }
 
 /// Start the settings GUI and wait for its window.
-fn assert_gui_opens(exe: &Path) {
+fn open_settings(exe: &Path) -> Running {
     let mut gui = Running(Command::new(exe).spawn().expect("spawn arcthumb-config"));
     let opened = wait_until(|| {
         if let Some(status) = gui.0.try_wait().expect("try_wait") {
@@ -522,6 +522,7 @@ fn assert_gui_opens(exe: &Path) {
         "no settings window; found {:?}",
         windows_of(gui.0.id())
     );
+    gui
 }
 
 /// Class and title of every visible top-level window of a process.
@@ -628,7 +629,7 @@ fn installer_installs_upgrades_and_uninstalls() {
             );
         }
         assert!(registry::is_preview_handler_listed(scope), "{scope:?}");
-        assert_gui_opens(&config);
+        drop(open_settings(&config));
 
         // Upgrading keeps what the user switched off.
         let scope_arg = match scope {
@@ -640,7 +641,21 @@ fn installer_installs_upgrades_and_uninstalls() {
         // Explorer has the DLL loaded for as long as it runs. That must
         // stop neither the upgrade nor the uninstaller below.
         let _in_use = Loaded::new(&dir.join("arcthumb.dll"));
+        // Nor must an open settings window. Setup has to leave it alone:
+        // looking for it with Windows' Restart Manager could freeze the
+        // machine (see CloseApplications in arcthumb.iss).
+        let mut settings = open_settings(&config);
         run_setup(scope);
+        assert!(
+            settings.0.try_wait().expect("try_wait").is_none(),
+            "{scope:?}: the upgrade closed the settings window"
+        );
+        assert!(config.is_file(), "{scope:?}: no settings program");
+        assert!(
+            dir.join("arcthumb-config.old1.exe").is_file(),
+            "{scope:?}: the program in use was not moved aside"
+        );
+        drop(settings);
         assert!(
             !registry::is_folders_enabled(scope),
             "{scope:?}: the upgrade switched folders back on"
